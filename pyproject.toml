@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "chatmap"
+version = "0.1.0"
+description = "AI red team conversation mapper. Capture, index, and search LLM interactions during security assessments."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+authors = [
+    { name = "pitl0rd" },
+]
+keywords = ["ai-security", "red-team", "llm", "proxy", "conversation-mapper"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Information Technology",
+    "Programming Language :: Python :: 3",
+    "Topic :: Security",
+]
+dependencies = [
+    "click>=8.1",
+    "httpx>=0.27",
+    "pydantic>=2.0",
+    "rich>=13.0",
+    "mitmproxy>=10.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+]
+
+[project.scripts]
+chatmap = "chatmap.cli:cli"
+
+[tool.setuptools.packages.find]
+include = ["chatmap*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

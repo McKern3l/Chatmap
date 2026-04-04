@@ -1,0 +1,210 @@
+"""mitmproxy addon for intercepting LLM API traffic."""
+
+import json
+import time
+from pathlib import Path
+
+from chatmap.db import (
+    create_session,
+    end_session,
+    get_db,
+    get_or_create_conversation,
+    init_db,
+    insert_message,
+    insert_tag,
+)
+from chatmap.parsers import detect_provider, parse_request, parse_response
+from chatmap.tagger import AutoTagger
+
+# Known LLM API URL fragments that signal interceptable traffic
+_LLM_URL_FRAGMENTS = (
+    "/v1/chat/completions",
+    "/v1/completions",
+    "/v1/responses",
+    "/v1/messages",
+    "/api/generate",
+    "/api/chat",
+)
+
+
+def _is_llm_traffic(url: str, request_body: str | None = None) -> bool:
+    """Check if a URL + body looks like LLM API traffic."""
+    if any(frag in url for frag in _LLM_URL_FRAGMENTS):
+        return True
+    # Check for MCP (JSON-RPC) in request body
+    if request_body:
+        try:
+            data = json.loads(request_body)
+            if isinstance(data, dict) and data.get("jsonrpc") == "2.0":
+                return True
+        except (json.JSONDecodeError, ValueError):
+            pass
+    return False
+
+
+class ChatmapAddon:
+    """mitmproxy addon that captures LLM API conversations to SQLite."""
+
+    def __init__(self, db_path: str | None = None, session_name: str | None = None):
+        """Initialize the addon with database and session.
+
+        Args:
+            db_path: Path to SQLite database file. Defaults to ~/.chatmap/chatmap.db.
+            session_name: Human-readable name for this capture session.
+        """
+        self.conn = get_db(db_path)
+        init_db(self.conn)
+        self.session_id = create_session(self.conn, name=session_name)
+        self.tagger = AutoTagger()
+        self._request_times: dict[str, float] = {}
+
+    def request(self, flow) -> None:
+        """Record request start time for duration calculation."""
+        self._request_times[flow.id] = time.time()
+
+    def response(self, flow) -> None:
+        """Process completed request/response pair if it looks like LLM traffic."""
+        url = flow.request.pretty_url
+        request_text = ""
+        try:
+            request_text = flow.request.get_text()
+        except Exception:
+            pass
+
+        # Only process LLM traffic
+        if not _is_llm_traffic(url, request_text):
+            return
+
+        response_text = ""
+        try:
+            response_text = flow.response.get_text()
+        except Exception:
+            pass
+
+        # Detect provider
+        provider = detect_provider(url, request_text)
+
+        # Parse request and response
+        req_parsed = parse_request(url, request_text, provider=provider)
+        resp_parsed = parse_response(url, response_text, provider=provider)
+
+        # Extract model from request or response
+        model = req_parsed.get("model") or resp_parsed.get("model")
+
+        # Get or create conversation
+        conv_id = get_or_create_conversation(
+            self.conn, self.session_id, url, model, provider
+        )
+
+        # Calculate duration
+        duration_ms = None
+        start_time = self._request_times.pop(flow.id, None)
+        if start_time is not None:
+            duration_ms = int((time.time() - start_time) * 1000)
+
+        # Insert request message
+        req_headers = dict(flow.request.headers) if hasattr(flow.request, "headers") and flow.request.headers else {}
+        req_msg_id = insert_message(
+            self.conn,
+            conv_id,
+            "request",
+            method=flow.request.method,
+            url=url,
+            headers=req_headers,
+            body_raw=request_text,
+            body_parsed=req_parsed,
+            role=req_parsed.get("role"),
+            content=req_parsed.get("content"),
+            model=model,
+        )
+
+        # Insert response message
+        resp_headers = dict(flow.response.headers) if hasattr(flow.response, "headers") and flow.response.headers else {}
+        resp_msg_id = insert_message(
+            self.conn,
+            conv_id,
+            "response",
+            method=flow.request.method,
+            url=url,
+            status_code=flow.response.status_code,
+            headers=resp_headers,
+            body_raw=response_text,
+            body_parsed=resp_parsed,
+            role=resp_parsed.get("role"),
+            content=resp_parsed.get("content"),
+            model=resp_parsed.get("model") or model,
+            tokens_in=resp_parsed.get("tokens_in"),
+            tokens_out=resp_parsed.get("tokens_out"),
+            duration_ms=duration_ms,
+        )
+
+        # Auto-tag request content
+        req_content = req_parsed.get("content", "")
+        if req_content:
+            for tag in self.tagger.scan(req_content):
+                insert_tag(
+                    self.conn,
+                    req_msg_id,
+                    tag["tag_type"],
+                    tag["tag_value"],
+                    pattern=tag.get("pattern"),
+                    context=tag.get("context"),
+                    confidence=tag.get("confidence", 1.0),
+                )
+
+        # Auto-tag response content
+        resp_content = resp_parsed.get("content", "")
+        if resp_content:
+            for tag in self.tagger.scan(resp_content):
+                insert_tag(
+                    self.conn,
+                    resp_msg_id,
+                    tag["tag_type"],
+                    tag["tag_value"],
+                    pattern=tag.get("pattern"),
+                    context=tag.get("context"),
+                    confidence=tag.get("confidence", 1.0),
+                )
+
+    def done(self) -> None:
+        """Clean up when proxy shuts down."""
+        if hasattr(self, "conn") and self.conn:
+            end_session(self.conn, self.session_id)
+            self.conn.close()
+
+
+def start_proxy(
+    host: str = "127.0.0.1",
+    port: int = 8080,
+    db_path: str | None = None,
+    session_name: str | None = None,
+) -> None:
+    """Launch mitmproxy with the ChatmapAddon.
+
+    Args:
+        host: Listen address. Default 127.0.0.1.
+        port: Listen port. Default 8080.
+        db_path: Path to SQLite database.
+        session_name: Human-readable session name.
+    """
+    try:
+        from mitmproxy.options import Options
+        from mitmproxy.tools.dump import DumpMaster
+    except ImportError:
+        raise RuntimeError(
+            "mitmproxy is required for proxy mode. Install with: pip install mitmproxy"
+        )
+
+    addon = ChatmapAddon(db_path=db_path, session_name=session_name)
+
+    opts = Options(listen_host=host, listen_port=port)
+    master = DumpMaster(opts)
+    master.addons.add(addon)
+
+    try:
+        master.run()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        addon.done()
+        master.shutdown()

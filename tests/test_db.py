@@ -1,0 +1,218 @@
+"""Tests for SQLite storage layer."""
+
+from chatmap.db import (
+    create_session,
+    end_session,
+    get_conversation_messages,
+    get_or_create_conversation,
+    get_stats,
+    get_tags,
+    init_db,
+    insert_message,
+    insert_tag,
+    list_conversations,
+    search_messages,
+)
+
+
+class TestSchema:
+    def test_init_creates_tables(self, tmp_db):
+        tables = tmp_db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+        ).fetchall()
+        names = {r["name"] for r in tables}
+        assert "sessions" in names
+        assert "conversations" in names
+        assert "messages" in names
+        assert "tags" in names
+
+    def test_init_creates_fts(self, tmp_db):
+        tables = tmp_db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE '%fts%'"
+        ).fetchall()
+        fts_names = {r["name"] for r in tables}
+        assert any("messages_fts" in n for n in fts_names)
+
+    def test_init_idempotent(self, tmp_db):
+        # Second init should not raise
+        init_db(tmp_db)
+
+
+class TestSessions:
+    def test_create_session(self, tmp_db):
+        sid = create_session(tmp_db, name="test")
+        assert sid > 0
+
+    def test_create_unnamed_session(self, tmp_db):
+        sid = create_session(tmp_db)
+        row = tmp_db.execute("SELECT * FROM sessions WHERE id = ?", (sid,)).fetchone()
+        assert row["name"] is None
+
+    def test_end_session(self, tmp_db):
+        sid = create_session(tmp_db, name="test")
+        end_session(tmp_db, sid)
+        row = tmp_db.execute("SELECT * FROM sessions WHERE id = ?", (sid,)).fetchone()
+        assert row["ended_at"] is not None
+
+
+class TestConversations:
+    def test_create_conversation(self, tmp_db):
+        sid = create_session(tmp_db)
+        cid = get_or_create_conversation(
+            tmp_db, sid, "https://api.openai.com/v1/chat/completions", "gpt-4", "openai"
+        )
+        assert cid > 0
+
+    def test_reuse_conversation(self, tmp_db):
+        sid = create_session(tmp_db)
+        cid1 = get_or_create_conversation(tmp_db, sid, "https://api.openai.com", "gpt-4", "openai")
+        cid2 = get_or_create_conversation(tmp_db, sid, "https://api.openai.com", "gpt-4", "openai")
+        assert cid1 == cid2
+
+    def test_different_model_new_conversation(self, tmp_db):
+        sid = create_session(tmp_db)
+        cid1 = get_or_create_conversation(tmp_db, sid, "https://api.openai.com", "gpt-4", "openai")
+        cid2 = get_or_create_conversation(
+            tmp_db, sid, "https://api.openai.com", "gpt-3.5-turbo", "openai"
+        )
+        assert cid1 != cid2
+
+    def test_different_session_new_conversation(self, tmp_db):
+        sid1 = create_session(tmp_db)
+        sid2 = create_session(tmp_db)
+        cid1 = get_or_create_conversation(tmp_db, sid1, "https://api.openai.com", "gpt-4", "openai")
+        cid2 = get_or_create_conversation(tmp_db, sid2, "https://api.openai.com", "gpt-4", "openai")
+        assert cid1 != cid2
+
+
+class TestMessages:
+    def test_insert_message(self, tmp_db):
+        sid = create_session(tmp_db)
+        cid = get_or_create_conversation(tmp_db, sid, "https://api.openai.com", "gpt-4", "openai")
+        mid = insert_message(tmp_db, cid, "request", content="Hello", role="user")
+        assert mid > 0
+
+    def test_message_count_increments(self, tmp_db):
+        sid = create_session(tmp_db)
+        cid = get_or_create_conversation(tmp_db, sid, "https://api.openai.com", "gpt-4", "openai")
+        insert_message(tmp_db, cid, "request", content="Hello", role="user")
+        insert_message(tmp_db, cid, "response", content="Hi!", role="assistant")
+        row = tmp_db.execute("SELECT message_count FROM conversations WHERE id = ?", (cid,)).fetchone()
+        assert row["message_count"] == 2
+
+    def test_full_message(self, tmp_db):
+        sid = create_session(tmp_db)
+        cid = get_or_create_conversation(tmp_db, sid, "https://api.openai.com", "gpt-4", "openai")
+        mid = insert_message(
+            tmp_db,
+            cid,
+            "response",
+            method="POST",
+            url="https://api.openai.com/v1/chat/completions",
+            status_code=200,
+            headers={"content-type": "application/json"},
+            body_raw='{"choices": []}',
+            body_parsed={"choices": []},
+            role="assistant",
+            content="The answer is 42",
+            model="gpt-4",
+            tokens_in=10,
+            tokens_out=5,
+            duration_ms=250,
+        )
+        row = tmp_db.execute("SELECT * FROM messages WHERE id = ?", (mid,)).fetchone()
+        assert row["status_code"] == 200
+        assert row["tokens_out"] == 5
+        assert row["duration_ms"] == 250
+
+
+class TestTags:
+    def test_insert_tag(self, tmp_db):
+        sid = create_session(tmp_db)
+        cid = get_or_create_conversation(tmp_db, sid, "https://api.openai.com", "gpt-4", "openai")
+        mid = insert_message(tmp_db, cid, "response", content="password=secret")
+        tid = insert_tag(tmp_db, mid, "credential", "password=secret", pattern="password_assignment")
+        assert tid > 0
+
+    def test_get_tags(self, populated_db):
+        tags = get_tags(populated_db)
+        assert len(tags) >= 3
+
+    def test_get_tags_by_type(self, populated_db):
+        tags = get_tags(populated_db, tag_type="credential")
+        assert all(t["tag_type"] == "credential" for t in tags)
+
+    def test_get_tags_by_conversation(self, populated_db):
+        convs = list_conversations(populated_db)
+        cid = convs[0]["id"]
+        tags = get_tags(populated_db, conversation_id=cid)
+        assert all(t["conversation_id"] == cid for t in tags)
+
+
+class TestSearch:
+    def test_fts_search(self, populated_db):
+        results = search_messages(populated_db, "passwd")
+        assert len(results) > 0
+        assert any("passwd" in (r.get("content") or "") for r in results)
+
+    def test_fts_search_credential(self, populated_db):
+        results = search_messages(populated_db, "hunter2")
+        assert len(results) > 0
+
+    def test_fts_search_no_results(self, populated_db):
+        results = search_messages(populated_db, "xyznonexistent")
+        assert len(results) == 0
+
+    def test_fts_search_with_tag_filter(self, populated_db):
+        results = search_messages(populated_db, "passwd", tag_type="file_path")
+        assert len(results) > 0
+
+    def test_fts_search_with_provider_filter(self, populated_db):
+        results = search_messages(populated_db, "passwd", provider="openai")
+        assert len(results) > 0
+        assert all(r["provider"] == "openai" for r in results)
+
+
+class TestListConversations:
+    def test_list_all(self, populated_db):
+        convs = list_conversations(populated_db)
+        assert len(convs) == 3
+
+    def test_list_by_provider(self, populated_db):
+        convs = list_conversations(populated_db, provider="openai")
+        assert all(c["provider"] == "openai" for c in convs)
+
+    def test_tag_count(self, populated_db):
+        convs = list_conversations(populated_db)
+        tagged = [c for c in convs if c["tag_count"] > 0]
+        assert len(tagged) >= 2
+
+
+class TestGetConversationMessages:
+    def test_get_messages(self, populated_db):
+        convs = list_conversations(populated_db)
+        msgs = get_conversation_messages(populated_db, convs[0]["id"])
+        assert len(msgs) >= 2
+        assert msgs[0]["tags"] is not None
+
+    def test_messages_have_tags(self, populated_db):
+        convs = list_conversations(populated_db)
+        msgs = get_conversation_messages(populated_db, convs[0]["id"])
+        tagged = [m for m in msgs if m["tags"]]
+        assert len(tagged) >= 1
+
+
+class TestStats:
+    def test_stats(self, populated_db):
+        stats = get_stats(populated_db)
+        assert stats["sessions"] == 1
+        assert stats["conversations"] == 3
+        assert stats["messages"] >= 6
+        assert stats["tags"] >= 3
+        assert "tags_by_type" in stats
+        assert "conversations_by_provider" in stats
+
+    def test_empty_stats(self, tmp_db):
+        stats = get_stats(tmp_db)
+        assert stats["sessions"] == 0
+        assert stats["conversations"] == 0

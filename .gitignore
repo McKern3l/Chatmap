@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.eggs/
+*.egg
+*.db
+.chatmap/
+.pytest_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+*.swp
+*.swo
+.DS_Store
