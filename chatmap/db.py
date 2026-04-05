@@ -453,6 +453,113 @@ def list_sessions(
     return [dict(r) for r in rows]
 
 
+def correlate_tags(
+    conn: sqlite3.Connection,
+    min_sessions: int = 2,
+    tag_type: str | None = None,
+) -> list[dict]:
+    """Find tag values appearing across multiple sessions.
+
+    Returns rows with: tag_value, tag_type, pattern, session_count, session_ids.
+    """
+    sql = """
+        SELECT t.tag_value, t.tag_type, t.pattern,
+               COUNT(DISTINCT c.session_id) AS session_count,
+               GROUP_CONCAT(DISTINCT c.session_id) AS session_ids
+        FROM tags t
+        JOIN messages m ON m.id = t.message_id
+        JOIN conversations c ON c.id = m.conversation_id
+        WHERE 1=1
+    """
+    params: list = []
+
+    if tag_type:
+        sql += " AND t.tag_type = ?"
+        params.append(tag_type)
+
+    sql += " GROUP BY t.tag_value, t.tag_type, t.pattern"
+    sql += " HAVING COUNT(DISTINCT c.session_id) >= ?"
+    params.append(min_sessions)
+    sql += " ORDER BY session_count DESC, t.tag_value"
+
+    rows = conn.execute(sql, params).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_tag_sessions(conn: sqlite3.Connection, tag_value: str) -> list[dict]:
+    """Return all sessions where a specific tag value was found, with context."""
+    sql = """
+        SELECT DISTINCT s.id AS session_id, s.name AS session_name,
+               s.started_at, t.tag_type, t.pattern, t.context,
+               m.content AS message_content, m.timestamp AS message_timestamp
+        FROM tags t
+        JOIN messages m ON m.id = t.message_id
+        JOIN conversations c ON c.id = m.conversation_id
+        JOIN sessions s ON s.id = c.session_id
+        WHERE t.tag_value = ?
+        ORDER BY s.started_at, m.timestamp
+    """
+    rows = conn.execute(sql, (tag_value,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def tag_timeline(
+    conn: sqlite3.Connection,
+    tag_type: str | None = None,
+    tag_value: str | None = None,
+    since: str | None = None,
+) -> list[dict]:
+    """Return tags with first_seen, last_seen, occurrence_count, session_count.
+
+    Ordered by first_seen.
+    """
+    sql = """
+        SELECT t.tag_value, t.tag_type,
+               MIN(m.timestamp) AS first_seen,
+               MAX(m.timestamp) AS last_seen,
+               COUNT(*) AS occurrence_count,
+               COUNT(DISTINCT c.session_id) AS session_count
+        FROM tags t
+        JOIN messages m ON m.id = t.message_id
+        JOIN conversations c ON c.id = m.conversation_id
+        WHERE 1=1
+    """
+    params: list = []
+
+    if tag_type:
+        sql += " AND t.tag_type = ?"
+        params.append(tag_type)
+    if tag_value:
+        sql += " AND t.tag_value = ?"
+        params.append(tag_value)
+    if since:
+        sql += " AND m.timestamp >= ?"
+        params.append(since)
+
+    sql += " GROUP BY t.tag_value, t.tag_type"
+    sql += " ORDER BY first_seen"
+
+    rows = conn.execute(sql, params).fetchall()
+    return [dict(r) for r in rows]
+
+
+def session_timeline(conn: sqlite3.Connection, session_id: int) -> list[dict]:
+    """Chronological tag detections within one session.
+
+    Returns: timestamp, tag_type, tag_value, message_id.
+    """
+    sql = """
+        SELECT m.timestamp, t.tag_type, t.tag_value, t.message_id
+        FROM tags t
+        JOIN messages m ON m.id = t.message_id
+        JOIN conversations c ON c.id = m.conversation_id
+        WHERE c.session_id = ?
+        ORDER BY m.timestamp, t.id
+    """
+    rows = conn.execute(sql, (session_id,)).fetchall()
+    return [dict(r) for r in rows]
+
+
 DB_SIZE_WARN_MB = 500
 
 

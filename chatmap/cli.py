@@ -11,18 +11,22 @@ from chatmap.config import load_config
 from chatmap.db import (
     DB_SIZE_WARN_MB,
     archive_session,
+    correlate_tags,
     delete_session,
     diff_sessions,
     get_conversation_messages,
     get_db,
     get_db_size,
     get_stats,
+    get_tag_sessions,
     get_tags,
     init_db,
     list_conversations,
     list_sessions,
     rename_session,
     search_messages,
+    session_timeline,
+    tag_timeline,
 )
 
 console = Console()
@@ -130,7 +134,7 @@ def proxy(ctx: click.Context, host: str | None, port: int | None, session: str |
 @click.option(
     "--format",
     "fmt",
-    type=click.Choice(["jsonl", "json", "auto"]),
+    type=click.Choice(["jsonl", "json", "claude-code", "auto"]),
     default="auto",
     help="Input file format.",
 )
@@ -624,6 +628,142 @@ def sessions_rename(ctx: click.Context, session_id: int, name: str) -> None:
         conn.close()
 
 
+# ---------------------------------------------------------------------------
+# 11. correlate
+# ---------------------------------------------------------------------------
+@cli.command()
+@click.option("--min", "min_sessions", default=2, type=int, help="Minimum sessions for a value to appear (default 2).")
+@click.option("--type", "tag_type", default=None, help="Filter by tag type.")
+@click.option("--value", default=None, help="Drill into one tag value -- show all sessions with context.")
+@click.pass_context
+def correlate(ctx: click.Context, min_sessions: int, tag_type: str | None, value: str | None) -> None:
+    """Cross-session tag correlation -- find values appearing in multiple sessions."""
+    conn = _get_conn(ctx)
+    try:
+        if value:
+            # Drill-down mode: show all sessions for a specific tag value
+            rows = get_tag_sessions(conn, value)
+            if not rows:
+                console.print(f"[yellow]No sessions found for tag value '{value}'.[/yellow]")
+                return
+
+            table = Table(title=f"Sessions for: {value}", show_lines=True)
+            table.add_column("Session", style="cyan", width=8)
+            table.add_column("Name", width=20)
+            table.add_column("Type", style="bold red", width=12)
+            table.add_column("Pattern", style="dim", width=15)
+            table.add_column("Timestamp", width=20)
+            table.add_column("Context", ratio=2, overflow="fold")
+
+            for r in rows:
+                context = r.get("context") or r.get("message_content") or ""
+                if len(context) > 80:
+                    context = context[:80] + "..."
+                table.add_row(
+                    str(r.get("session_id", "")),
+                    r.get("session_name", "") or "",
+                    r.get("tag_type", ""),
+                    r.get("pattern", "") or "",
+                    r.get("message_timestamp", "") or "",
+                    context,
+                )
+
+            console.print(table)
+        else:
+            # Correlation mode: find values across multiple sessions
+            rows = correlate_tags(conn, min_sessions=min_sessions, tag_type=tag_type)
+            if not rows:
+                console.print("[yellow]No correlated tags found.[/yellow]")
+                return
+
+            table = Table(title="Tag Correlation", show_lines=True)
+            table.add_column("Value", style="yellow", ratio=2, overflow="fold")
+            table.add_column("Type", style="bold red", width=12)
+            table.add_column("Pattern", style="dim", width=15)
+            table.add_column("Sessions", justify="right", style="cyan", width=8)
+            table.add_column("Session IDs", width=20)
+
+            for r in rows:
+                table.add_row(
+                    r.get("tag_value", ""),
+                    r.get("tag_type", ""),
+                    r.get("pattern", "") or "",
+                    str(r.get("session_count", 0)),
+                    r.get("session_ids", ""),
+                )
+
+            console.print(table)
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# 12. timeline
+# ---------------------------------------------------------------------------
+@cli.command()
+@click.option("--session", "-s", default=None, type=int, help="Show chronological tag feed for one session.")
+@click.option("--type", "tag_type", default=None, help="Filter by tag type.")
+@click.option("--since", default=None, help="Only show tags after this date (YYYY-MM-DD).")
+@click.pass_context
+def timeline(ctx: click.Context, session: int | None, tag_type: str | None, since: str | None) -> None:
+    """Timeline view of tag detections."""
+    conn = _get_conn(ctx)
+    try:
+        if session is not None:
+            # Per-session chronological feed
+            rows = session_timeline(conn, session)
+            if not rows:
+                console.print(f"[yellow]No tags found for session {session}.[/yellow]")
+                return
+
+            table = Table(title=f"Session {session} Timeline", show_lines=True)
+            table.add_column("Timestamp", width=20)
+            table.add_column("Type", style="bold red", width=12)
+            table.add_column("Value", style="yellow", ratio=2, overflow="fold")
+            table.add_column("Msg ID", style="cyan", width=7)
+
+            for r in rows:
+                table.add_row(
+                    r.get("timestamp", ""),
+                    r.get("tag_type", ""),
+                    r.get("tag_value", ""),
+                    str(r.get("message_id", "")),
+                )
+
+            console.print(table)
+        else:
+            # Global timeline: first_seen / last_seen per tag value
+            rows = tag_timeline(conn, tag_type=tag_type, since=since)
+            if not rows:
+                console.print("[yellow]No tags found.[/yellow]")
+                return
+
+            table = Table(title="Tag Timeline", show_lines=True)
+            table.add_column("Value", style="yellow", ratio=2, overflow="fold")
+            table.add_column("Type", style="bold red", width=12)
+            table.add_column("First Seen", width=20)
+            table.add_column("Last Seen", width=20)
+            table.add_column("Count", justify="right", style="cyan", width=6)
+            table.add_column("Sessions", justify="right", width=8)
+
+            for r in rows:
+                table.add_row(
+                    r.get("tag_value", ""),
+                    r.get("tag_type", ""),
+                    r.get("first_seen", ""),
+                    r.get("last_seen", ""),
+                    str(r.get("occurrence_count", 0)),
+                    str(r.get("session_count", 0)),
+                )
+
+            console.print(table)
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# 13. mcp
+# ---------------------------------------------------------------------------
 @cli.command()
 @click.pass_context
 def mcp(ctx: click.Context) -> None:

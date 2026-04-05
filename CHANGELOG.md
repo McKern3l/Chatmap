@@ -2,6 +2,23 @@
 
 All notable changes to Chatmap will be documented in this file.
 
+## [0.6.0] - 2026-04-05
+
+Reach: Claude Code import, cross-session tag correlation, timeline view.
+
+### Added
+
+- **Claude Code log import** — native import of CC session JSONL files (`~/.claude/projects/<dir>/<session>.jsonl`). Auto-detects CC format. Extracts user + assistant messages, tool_use blocks as `[tool_use: Bash] command`, tool_result blocks, skips thinking/progress/system lines. Model captured from first assistant message. `chatmap import --format claude-code` or auto-detect.
+  - Design decisions (Forge): reverse-engineered CC session format from ~/.claude/. Content blocks are heterogeneous (string or array of text/tool_use/tool_result/thinking) — parser handles all variants. tool_use blocks are high-value for tagging (contain commands, file paths, code) so they're rendered as readable text, not skipped. Thinking blocks skipped to avoid noise.
+
+- **Tag correlation** — `chatmap correlate` finds tag values appearing across multiple sessions. `--min N` sets threshold, `--type` filters, `--value` drills into one value showing all sessions with context.
+  - Design decisions (Prism): SQL uses GROUP BY tag_value with HAVING COUNT(DISTINCT session_id) to find cross-session patterns. Session IDs returned as comma-separated string for display simplicity.
+
+- **Timeline view** — `chatmap timeline` shows first_seen/last_seen/occurrence_count per tag value. `--session N` switches to chronological per-session feed. `--since YYYY-MM-DD` date filter. `--type` filter.
+  - Design decisions (Prism): global view aggregates across sessions for trend analysis. Per-session view is chronological for incident reconstruction. Both use the same underlying tag + message + conversation + session join chain.
+
+- 60 new tests (368 → 425). 14 commands total.
+
 ## [0.5.0] - 2026-04-05
 
 Session management, config file, MCP server, integration tests.

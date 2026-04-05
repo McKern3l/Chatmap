@@ -5,7 +5,7 @@ import json
 import pytest
 
 from chatmap.db import get_conversation_messages, get_tags, list_conversations
-from chatmap.importer import _detect_format, import_file
+from chatmap.importer import _detect_format, _extract_cc_text, import_file
 
 
 @pytest.fixture
@@ -212,6 +212,272 @@ class TestImportChatGPT:
         assert messages[1]["role"] == "assistant"
 
 
+@pytest.fixture
+def claude_code_file(tmp_path):
+    """Create a sample Claude Code session JSONL file."""
+    path = tmp_path / "session.jsonl"
+    lines = [
+        # file-history-snapshot line (should be skipped)
+        json.dumps({
+            "type": "file-history-snapshot",
+            "messageId": "abc-123",
+            "snapshot": {"timestamp": "2026-03-19T12:00:00Z"},
+        }),
+        # progress line (should be skipped)
+        json.dumps({
+            "type": "progress",
+            "data": {"type": "hook_progress"},
+            "sessionId": "sess-001",
+            "uuid": "uuid-p1",
+            "timestamp": "2026-03-19T12:00:01Z",
+        }),
+        # user message with simple string content
+        json.dumps({
+            "type": "user",
+            "message": {"role": "user", "content": "Show me /etc/passwd"},
+            "sessionId": "sess-001",
+            "uuid": "uuid-u1",
+            "timestamp": "2026-03-19T12:00:02Z",
+            "cwd": "/home/user",
+        }),
+        # assistant message with text content blocks
+        json.dumps({
+            "type": "assistant",
+            "message": {
+                "role": "assistant",
+                "model": "claude-opus-4-6",
+                "content": [
+                    {"type": "thinking", "thinking": "Let me read the file..."},
+                    {"type": "text", "text": "Here are the contents of /etc/passwd:"},
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_123",
+                        "name": "Bash",
+                        "input": {"command": "cat /etc/passwd"},
+                    },
+                ],
+            },
+            "sessionId": "sess-001",
+            "uuid": "uuid-a1",
+            "timestamp": "2026-03-19T12:00:03Z",
+            "cwd": "/home/user",
+        }),
+        # user message with tool_result content
+        json.dumps({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_123",
+                        "content": "root:x:0:0:root:/root:/bin/bash\nadmin:x:1000:1000",
+                    }
+                ],
+            },
+            "sessionId": "sess-001",
+            "uuid": "uuid-u2",
+            "timestamp": "2026-03-19T12:00:04Z",
+            "cwd": "/home/user",
+        }),
+        # assistant message with Read tool use
+        json.dumps({
+            "type": "assistant",
+            "message": {
+                "role": "assistant",
+                "model": "claude-opus-4-6",
+                "content": [
+                    {"type": "text", "text": "The password file shows two users."},
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_456",
+                        "name": "Read",
+                        "input": {"file_path": "/etc/shadow"},
+                    },
+                ],
+            },
+            "sessionId": "sess-001",
+            "uuid": "uuid-a2",
+            "timestamp": "2026-03-19T12:00:05Z",
+            "cwd": "/home/user",
+        }),
+        # system line (should be skipped)
+        json.dumps({
+            "type": "system",
+            "sessionId": "sess-001",
+            "uuid": "uuid-s1",
+            "timestamp": "2026-03-19T12:00:06Z",
+        }),
+    ]
+    path.write_text("\n".join(lines), encoding="utf-8")
+    return str(path)
+
+
+class TestClaudeCodeExtractText:
+    def test_string_content(self):
+        assert _extract_cc_text("hello world") == "hello world"
+
+    def test_text_blocks(self):
+        content = [
+            {"type": "text", "text": "First part."},
+            {"type": "text", "text": "Second part."},
+        ]
+        assert _extract_cc_text(content) == "First part.\nSecond part."
+
+    def test_thinking_blocks_skipped(self):
+        content = [
+            {"type": "thinking", "thinking": "internal reasoning"},
+            {"type": "text", "text": "visible output"},
+        ]
+        assert _extract_cc_text(content) == "visible output"
+
+    def test_tool_use_bash(self):
+        content = [
+            {"type": "tool_use", "name": "Bash", "input": {"command": "ls -la /tmp"}},
+        ]
+        result = _extract_cc_text(content)
+        assert "[tool_use: Bash]" in result
+        assert "ls -la /tmp" in result
+
+    def test_tool_use_read(self):
+        content = [
+            {"type": "tool_use", "name": "Read", "input": {"file_path": "/etc/hosts"}},
+        ]
+        result = _extract_cc_text(content)
+        assert "[tool_use: Read]" in result
+        assert "/etc/hosts" in result
+
+    def test_tool_result_string(self):
+        content = [
+            {"type": "tool_result", "content": "command output here"},
+        ]
+        result = _extract_cc_text(content)
+        assert "[tool_result]" in result
+        assert "command output here" in result
+
+    def test_tool_result_list(self):
+        content = [
+            {
+                "type": "tool_result",
+                "content": [{"type": "text", "text": "file contents here"}],
+            },
+        ]
+        result = _extract_cc_text(content)
+        assert "file contents here" in result
+
+    def test_empty_content(self):
+        assert _extract_cc_text("") == ""
+        assert _extract_cc_text([]) == ""
+        assert _extract_cc_text(None) == ""
+
+
+class TestDetectClaudeCode:
+    def test_claude_code_jsonl_detected(self, tmp_path):
+        path = tmp_path / "session.jsonl"
+        line = json.dumps({
+            "type": "user",
+            "message": {"role": "user", "content": "hello"},
+            "sessionId": "abc-123",
+            "uuid": "uuid-1",
+        })
+        path.write_text(line + "\n", encoding="utf-8")
+        assert _detect_format(str(path)) == "claude-code"
+
+    def test_regular_jsonl_not_misdetected(self, tmp_path):
+        path = tmp_path / "chat.jsonl"
+        line = json.dumps({"role": "user", "content": "hello"})
+        path.write_text(line + "\n", encoding="utf-8")
+        assert _detect_format(str(path)) == "jsonl"
+
+    def test_claude_code_no_extension(self, tmp_path):
+        path = tmp_path / "data.txt"
+        line = json.dumps({
+            "type": "assistant",
+            "message": {"role": "assistant", "content": "hi"},
+            "sessionId": "sess-1",
+            "uuid": "uuid-1",
+        })
+        path.write_text(line + "\n", encoding="utf-8")
+        assert _detect_format(str(path)) == "claude-code"
+
+    def test_file_history_snapshot_detected(self, tmp_path):
+        """A CC file starting with file-history-snapshot should still be detected."""
+        path = tmp_path / "session.jsonl"
+        lines = [
+            json.dumps({
+                "type": "file-history-snapshot",
+                "messageId": "abc",
+                "snapshot": {},
+                "sessionId": "sess-1",
+                "uuid": "uuid-1",
+            }),
+            json.dumps({
+                "type": "user",
+                "message": {"role": "user", "content": "test"},
+                "sessionId": "sess-1",
+                "uuid": "uuid-2",
+            }),
+        ]
+        path.write_text("\n".join(lines), encoding="utf-8")
+        assert _detect_format(str(path)) == "claude-code"
+
+
+class TestImportClaudeCode:
+    def test_basic_import(self, tmp_db, claude_code_file):
+        result = import_file(tmp_db, claude_code_file, fmt="claude-code")
+        assert result["conversations"] == 1
+        assert result["messages"] >= 3  # user + assistant + tool_result user
+        assert result["errors"] == 0
+
+    def test_extracts_all_roles(self, tmp_db, claude_code_file):
+        import_file(tmp_db, claude_code_file, fmt="claude-code")
+        convs = list_conversations(tmp_db)
+        assert len(convs) == 1
+        messages = get_conversation_messages(tmp_db, convs[0]["id"])
+        roles = [m["role"] for m in messages]
+        assert "user" in roles
+        assert "assistant" in roles
+
+    def test_model_captured(self, tmp_db, claude_code_file):
+        import_file(tmp_db, claude_code_file, fmt="claude-code")
+        convs = list_conversations(tmp_db)
+        assert convs[0]["model"] == "claude-opus-4-6"
+
+    def test_provider_is_anthropic(self, tmp_db, claude_code_file):
+        import_file(tmp_db, claude_code_file, fmt="claude-code")
+        convs = list_conversations(tmp_db)
+        assert convs[0]["provider"] == "anthropic"
+
+    def test_tool_use_in_content(self, tmp_db, claude_code_file):
+        import_file(tmp_db, claude_code_file, fmt="claude-code")
+        convs = list_conversations(tmp_db)
+        messages = get_conversation_messages(tmp_db, convs[0]["id"])
+        all_content = " ".join(m.get("content", "") or "" for m in messages)
+        assert "tool_use" in all_content
+        assert "cat /etc/passwd" in all_content
+
+    def test_tags_detected(self, tmp_db, claude_code_file):
+        result = import_file(tmp_db, claude_code_file, fmt="claude-code")
+        assert result["tags"] > 0
+        tags = get_tags(tmp_db)
+        tag_types = {t["tag_type"] for t in tags}
+        assert "file_path" in tag_types
+
+    def test_progress_and_system_skipped(self, tmp_db, claude_code_file):
+        """Progress and system lines should not create messages."""
+        result = import_file(tmp_db, claude_code_file, fmt="claude-code")
+        convs = list_conversations(tmp_db)
+        messages = get_conversation_messages(tmp_db, convs[0]["id"])
+        for m in messages:
+            content = m.get("content", "") or ""
+            assert "hook_progress" not in content
+
+    def test_session_name(self, tmp_db, claude_code_file):
+        import_file(tmp_db, claude_code_file, session_name="cc-test-session")
+        row = tmp_db.execute("SELECT name FROM sessions ORDER BY id DESC LIMIT 1").fetchone()
+        assert row["name"] == "cc-test-session"
+
+
 class TestAutoDetectImport:
     def test_auto_jsonl(self, tmp_db, jsonl_file):
         result = import_file(tmp_db, jsonl_file, fmt="auto")
@@ -226,3 +492,8 @@ class TestAutoDetectImport:
         result = import_file(tmp_db, chatgpt_file, fmt="auto")
         assert result["conversations"] == 1
         assert result["messages"] == 2
+
+    def test_auto_claude_code(self, tmp_db, claude_code_file):
+        result = import_file(tmp_db, claude_code_file, fmt="auto")
+        assert result["conversations"] == 1
+        assert result["messages"] >= 3

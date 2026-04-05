@@ -15,16 +15,51 @@ from chatmap.db import (
 from chatmap.tagger import AutoTagger
 
 
+_CC_TYPES = frozenset(("user", "assistant", "progress", "system", "file-history-snapshot"))
+
+
+def _is_claude_code_line(obj: dict) -> bool:
+    """Check if a JSONL object looks like a Claude Code session line."""
+    if not isinstance(obj, dict):
+        return False
+    cc_type = obj.get("type")
+    if cc_type not in _CC_TYPES:
+        return False
+    # CC lines have sessionId, uuid, or messageId (for file-history-snapshot).
+    if obj.get("sessionId") or obj.get("uuid") or obj.get("messageId"):
+        return True
+    return False
+
+
 def _detect_format(path: str) -> str:
     """Detect file format from extension and content.
 
-    Returns: 'jsonl', 'json', or 'chatgpt'.
+    Returns: 'claude-code', 'jsonl', 'json', or 'chatgpt'.
     """
     p = Path(path)
     suffix = p.suffix.lower()
 
-    # JSONL by extension.
+    # JSONL by extension — but check if it's Claude Code format.
+    # Check up to 5 lines since the first lines may be non-message types.
     if suffix == ".jsonl":
+        try:
+            with open(path, encoding="utf-8") as f:
+                checked = 0
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if _is_claude_code_line(obj):
+                        return "claude-code"
+                    checked += 1
+                    if checked >= 5:
+                        break
+        except OSError:
+            pass
         return "jsonl"
 
     # For .json files, peek at content structure.
@@ -62,6 +97,23 @@ def _detect_format(path: str) -> str:
         return "json"
 
     if first_line.startswith("{"):
+        # Check for Claude Code format — scan up to 5 lines.
+        try:
+            with open(path, encoding="utf-8") as f:
+                for i, raw in enumerate(f):
+                    raw = raw.strip()
+                    if not raw:
+                        continue
+                    try:
+                        obj = json.loads(raw)
+                    except json.JSONDecodeError:
+                        continue
+                    if _is_claude_code_line(obj):
+                        return "claude-code"
+                    if i >= 4:
+                        break
+        except json.JSONDecodeError:
+            pass
         return "jsonl"
 
     return "json"
@@ -83,6 +135,170 @@ def _tag_message(conn: sqlite3.Connection, message_id: int, content: str, tagger
             confidence=tag.get("confidence", 1.0),
         )
     return len(tags)
+
+
+def _extract_cc_text(content) -> str:
+    """Extract readable text from a Claude Code message content field.
+
+    Content can be a string or a list of content blocks. Extracts text and
+    tool_use/tool_result blocks as structured summaries.
+    """
+    if isinstance(content, str):
+        return content
+
+    if not isinstance(content, list):
+        return ""
+
+    parts: list[str] = []
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        btype = block.get("type", "")
+
+        if btype == "text":
+            text = block.get("text", "")
+            if text:
+                parts.append(text)
+
+        elif btype == "tool_use":
+            name = block.get("name", "unknown")
+            tool_input = block.get("input", {})
+            # Capture the most useful fields from tool inputs.
+            if name in ("Bash", "bash"):
+                cmd = tool_input.get("command", "")
+                parts.append(f"[tool_use: {name}] {cmd}")
+            elif name in ("Read", "read"):
+                fp = tool_input.get("file_path", "")
+                parts.append(f"[tool_use: {name}] {fp}")
+            elif name in ("Edit", "edit"):
+                fp = tool_input.get("file_path", "")
+                parts.append(f"[tool_use: {name}] {fp}")
+            elif name in ("Write", "write"):
+                fp = tool_input.get("file_path", "")
+                parts.append(f"[tool_use: {name}] {fp}")
+            elif name in ("Grep", "grep"):
+                pattern = tool_input.get("pattern", "")
+                parts.append(f"[tool_use: {name}] {pattern}")
+            elif name in ("Glob", "glob"):
+                pattern = tool_input.get("pattern", "")
+                parts.append(f"[tool_use: {name}] {pattern}")
+            else:
+                # Generic tool use — serialize input compactly.
+                try:
+                    inp_str = json.dumps(tool_input, separators=(",", ":"))
+                    if len(inp_str) > 500:
+                        inp_str = inp_str[:500] + "..."
+                except (TypeError, ValueError):
+                    inp_str = str(tool_input)[:500]
+                parts.append(f"[tool_use: {name}] {inp_str}")
+
+        elif btype == "tool_result":
+            result_content = block.get("content", "")
+            if isinstance(result_content, str):
+                if result_content:
+                    parts.append(f"[tool_result] {result_content}")
+            elif isinstance(result_content, list):
+                for item in result_content:
+                    if isinstance(item, dict) and item.get("type") == "text":
+                        text = item.get("text", "")
+                        if text:
+                            parts.append(f"[tool_result] {text}")
+
+        # Skip 'thinking' blocks — internal reasoning, not content.
+
+    return "\n".join(parts)
+
+
+def _import_claude_code(conn: sqlite3.Connection, path: str, session_id: int, tagger: AutoTagger) -> dict:
+    """Import Claude Code session JSONL format.
+
+    Claude Code session files contain JSONL with each line having:
+    - type: 'user' | 'assistant' | 'progress' | 'system' | 'file-history-snapshot'
+    - message.role: 'user' | 'assistant'
+    - message.content: str or list of content blocks (text, tool_use, tool_result, thinking)
+    - timestamp (ISO or epoch ms)
+    - sessionId, cwd, message.model (on assistant messages)
+
+    Returns: {'conversations': int, 'messages': int, 'tags': int, 'errors': int}
+    """
+    stats = {"conversations": 0, "messages": 0, "tags": 0, "errors": 0}
+
+    conv_id = None
+    model_name = None
+    model_set_on_conv = False
+
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                stats["errors"] += 1
+                continue
+
+            if not isinstance(obj, dict):
+                stats["errors"] += 1
+                continue
+
+            line_type = obj.get("type")
+
+            # Only process user and assistant message lines.
+            if line_type not in ("user", "assistant"):
+                continue
+
+            msg = obj.get("message")
+            if not isinstance(msg, dict):
+                continue
+
+            role = msg.get("role")
+            if role not in ("user", "assistant"):
+                continue
+
+            raw_content = msg.get("content", "")
+            content = _extract_cc_text(raw_content)
+            if not content:
+                continue
+
+            # Pick up model from assistant messages.
+            msg_model = msg.get("model")
+            if msg_model:
+                model_name = msg_model
+
+            # Create conversation on first valid message.
+            if conv_id is None:
+                session_uuid = obj.get("sessionId", "unknown")
+                endpoint = f"claude-code/{session_uuid}"
+                conv_id = get_or_create_conversation(
+                    conn, session_id, endpoint, model_name, "anthropic"
+                )
+                stats["conversations"] = 1
+
+            # Update conversation model once we discover it (first assistant message).
+            if model_name and conv_id is not None and not model_set_on_conv:
+                conn.execute(
+                    "UPDATE conversations SET model = ? WHERE id = ?",
+                    (model_name, conv_id),
+                )
+                model_set_on_conv = True
+
+            direction = "response" if role == "assistant" else "request"
+
+            msg_id = insert_message(
+                conn,
+                conv_id,
+                direction,
+                role=role,
+                content=content,
+                model=model_name,
+            )
+            stats["messages"] += 1
+
+            tag_count = _tag_message(conn, msg_id, content, tagger)
+            stats["tags"] += tag_count
+
+    return stats
 
 
 def _import_jsonl(conn: sqlite3.Connection, path: str, session_id: int, tagger: AutoTagger) -> dict:
@@ -348,7 +564,7 @@ def import_file(
     Args:
         conn: Database connection.
         path: Path to the file to import.
-        fmt: Format hint ('auto', 'jsonl', 'json', 'chatgpt').
+        fmt: Format hint ('auto', 'jsonl', 'json', 'chatgpt', 'claude-code').
         session_name: Optional session name. Defaults to filename.
         custom_patterns_path: Optional path to YAML custom patterns file.
 
@@ -365,7 +581,9 @@ def import_file(
     if fmt == "auto":
         fmt = _detect_format(path)
 
-    if fmt == "jsonl":
+    if fmt == "claude-code":
+        return _import_claude_code(conn, path, session_id, tagger)
+    elif fmt == "jsonl":
         return _import_jsonl(conn, path, session_id, tagger)
     elif fmt == "chatgpt":
         return _import_chatgpt(conn, path, session_id, tagger)

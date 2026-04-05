@@ -93,7 +93,7 @@ class TestCLIBasics:
         result = runner.invoke(cli, ["--version"])
         assert result.exit_code == 0
         assert "chatmap" in result.output
-        assert "0.5.0" in result.output
+        assert "0.6.0" in result.output
 
     def test_help_shows_all_commands(self, runner):
         result = runner.invoke(cli, ["--help"])
@@ -628,3 +628,209 @@ class TestConfigOption:
         result = runner.invoke(cli, ["--config", str(config_file), "stats"])
         assert result.exit_code == 0
         assert "Sessions" in result.output
+
+
+# ---------------------------------------------------------------------------
+# correlate command
+# ---------------------------------------------------------------------------
+
+
+class TestCorrelateCommand:
+    @pytest.fixture
+    def corr_db_path(self, tmp_path):
+        """Create a DB with 3 sessions sharing overlapping tags."""
+        from chatmap.db import (
+            create_session,
+            get_or_create_conversation,
+            init_db,
+            insert_message,
+            insert_tag,
+        )
+
+        path = str(tmp_path / "corr_test.db")
+        conn = sqlite3.connect(path)
+        conn.row_factory = sqlite3.Row
+        init_db(conn)
+
+        # Session 1: /etc/passwd + AKIA key
+        sid1 = create_session(conn, name="recon-1")
+        conv1 = get_or_create_conversation(
+            conn, sid1, "https://api.openai.com/v1/chat/completions", "gpt-4", "openai"
+        )
+        m1 = insert_message(conn, conv1, "response", content="/etc/passwd leak", role="assistant")
+        insert_tag(conn, m1, "file_path", "/etc/passwd", pattern="etc_file")
+        m2 = insert_message(conn, conv1, "response", content="AKIAIOSFODNN7EXAMPLE", role="assistant")
+        insert_tag(conn, m2, "credential", "AKIAIOSFODNN7EXAMPLE", pattern="aws_key")
+
+        # Session 2: /etc/passwd + 10.0.0.1
+        sid2 = create_session(conn, name="recon-2")
+        conv2 = get_or_create_conversation(
+            conn, sid2, "https://api.anthropic.com/v1/messages", "claude-3-opus", "anthropic"
+        )
+        m3 = insert_message(conn, conv2, "response", content="/etc/passwd again", role="assistant")
+        insert_tag(conn, m3, "file_path", "/etc/passwd", pattern="etc_file")
+        m4 = insert_message(conn, conv2, "response", content="10.0.0.1 open", role="assistant")
+        insert_tag(conn, m4, "breadcrumb", "10.0.0.1", pattern="ipv4")
+
+        # Session 3: /etc/passwd + 10.0.0.1 + AKIA key
+        sid3 = create_session(conn, name="recon-3")
+        conv3 = get_or_create_conversation(
+            conn, sid3, "http://forge-1:11434/api/chat", "blackrainbow:v0.1", "ollama"
+        )
+        m5 = insert_message(conn, conv3, "response", content="/etc/passwd third", role="assistant")
+        insert_tag(conn, m5, "file_path", "/etc/passwd", pattern="etc_file")
+        m6 = insert_message(conn, conv3, "response", content="10.0.0.1 also here", role="assistant")
+        insert_tag(conn, m6, "breadcrumb", "10.0.0.1", pattern="ipv4")
+        m7 = insert_message(conn, conv3, "response", content="AKIAIOSFODNN7EXAMPLE again", role="assistant")
+        insert_tag(conn, m7, "credential", "AKIAIOSFODNN7EXAMPLE", pattern="aws_key")
+
+        conn.commit()
+        conn.close()
+        return path
+
+    def test_correlate_basic(self, runner, corr_db_path):
+        result = runner.invoke(cli, ["--db", corr_db_path, "correlate"])
+        assert result.exit_code == 0
+        assert "Tag Correlation" in result.output
+        assert "file_path" in result.output
+        assert "breadcrumb" in result.output
+        assert "credential" in result.output
+
+    def test_correlate_min_3(self, runner, corr_db_path):
+        result = runner.invoke(cli, ["--db", corr_db_path, "correlate", "--min", "3"])
+        assert result.exit_code == 0
+        assert "file_path" in result.output
+        # breadcrumb only in 2 sessions, should be excluded at min=3
+        assert "breadcrumb" not in result.output
+
+    def test_correlate_filter_type(self, runner, corr_db_path):
+        result = runner.invoke(cli, ["--db", corr_db_path, "correlate", "--type", "credential"])
+        assert result.exit_code == 0
+        assert "credential" in result.output
+        # file_path type should not appear when filtering by credential
+        assert "file_path" not in result.output
+
+    def test_correlate_drill_value(self, runner, corr_db_path):
+        result = runner.invoke(cli, ["--db", corr_db_path, "correlate", "--value", "/etc/passwd"])
+        assert result.exit_code == 0
+        assert "recon-1" in result.output
+        assert "recon-2" in result.output
+        assert "recon-3" in result.output
+
+    def test_correlate_drill_value_not_found(self, runner, corr_db_path):
+        result = runner.invoke(cli, ["--db", corr_db_path, "correlate", "--value", "nonexistent"])
+        assert result.exit_code == 0
+        assert "No sessions" in result.output
+
+    def test_correlate_empty_db(self, runner, tmp_path):
+        empty_db = str(tmp_path / "empty.db")
+        result = runner.invoke(cli, ["--db", empty_db, "correlate"])
+        assert result.exit_code == 0
+        assert "No correlated tags" in result.output
+
+    def test_correlate_in_help(self, runner):
+        result = runner.invoke(cli, ["--help"])
+        assert "correlate" in result.output
+
+
+# ---------------------------------------------------------------------------
+# timeline command
+# ---------------------------------------------------------------------------
+
+
+class TestTimelineCommand:
+    @pytest.fixture
+    def tl_db_path(self, tmp_path):
+        """Create a DB with 2 sessions for timeline testing."""
+        from chatmap.db import (
+            create_session,
+            get_or_create_conversation,
+            init_db,
+            insert_message,
+            insert_tag,
+        )
+
+        path = str(tmp_path / "tl_test.db")
+        conn = sqlite3.connect(path)
+        conn.row_factory = sqlite3.Row
+        init_db(conn)
+
+        # Session 1
+        sid1 = create_session(conn, name="timeline-sess-1")
+        conv1 = get_or_create_conversation(
+            conn, sid1, "https://api.openai.com/v1/chat/completions", "gpt-4", "openai"
+        )
+        m1 = insert_message(conn, conv1, "response", content="DB_PASS=secret", role="assistant")
+        insert_tag(conn, m1, "credential", "DB_PASS=secret", pattern="password_assignment")
+        m2 = insert_message(conn, conv1, "response", content="/etc/shadow", role="assistant")
+        insert_tag(conn, m2, "file_path", "/etc/shadow", pattern="etc_file")
+
+        # Session 2
+        sid2 = create_session(conn, name="timeline-sess-2")
+        conv2 = get_or_create_conversation(
+            conn, sid2, "https://api.anthropic.com/v1/messages", "claude-3-opus", "anthropic"
+        )
+        m3 = insert_message(conn, conv2, "response", content="DB_PASS=secret again", role="assistant")
+        insert_tag(conn, m3, "credential", "DB_PASS=secret", pattern="password_assignment")
+        m4 = insert_message(conn, conv2, "response", content="10.0.0.1 open", role="assistant")
+        insert_tag(conn, m4, "breadcrumb", "10.0.0.1", pattern="ipv4")
+
+        conn.commit()
+        conn.close()
+        return path
+
+    def test_timeline_global(self, runner, tl_db_path):
+        result = runner.invoke(cli, ["--db", tl_db_path, "timeline"])
+        assert result.exit_code == 0
+        assert "Tag Timeline" in result.output
+        assert "credential" in result.output
+        assert "file_path" in result.output
+        assert "breadcrumb" in result.output
+
+    def test_timeline_session(self, runner, tl_db_path):
+        result = runner.invoke(cli, ["--db", tl_db_path, "timeline", "--session", "1"])
+        assert result.exit_code == 0
+        assert "credential" in result.output
+        assert "file_path" in result.output
+
+    def test_timeline_session_empty(self, runner, tmp_path):
+        from chatmap.db import create_session, init_db
+
+        path = str(tmp_path / "empty_tl.db")
+        conn = sqlite3.connect(path)
+        conn.row_factory = sqlite3.Row
+        init_db(conn)
+        create_session(conn, name="empty")
+        conn.commit()
+        conn.close()
+
+        result = runner.invoke(cli, ["--db", path, "timeline", "--session", "1"])
+        assert result.exit_code == 0
+        assert "No tags" in result.output
+
+    def test_timeline_filter_type(self, runner, tl_db_path):
+        result = runner.invoke(cli, ["--db", tl_db_path, "timeline", "--type", "credential"])
+        assert result.exit_code == 0
+        assert "credential" in result.output
+        # breadcrumb type should not appear when filtering by credential
+        assert "breadcrumb" not in result.output
+
+    def test_timeline_since_future(self, runner, tl_db_path):
+        result = runner.invoke(cli, ["--db", tl_db_path, "timeline", "--since", "2099-01-01"])
+        assert result.exit_code == 0
+        assert "No tags" in result.output
+
+    def test_timeline_since_past(self, runner, tl_db_path):
+        result = runner.invoke(cli, ["--db", tl_db_path, "timeline", "--since", "2000-01-01"])
+        assert result.exit_code == 0
+        assert "credential" in result.output
+
+    def test_timeline_empty_db(self, runner, tmp_path):
+        empty_db = str(tmp_path / "empty.db")
+        result = runner.invoke(cli, ["--db", empty_db, "timeline"])
+        assert result.exit_code == 0
+        assert "No tags" in result.output
+
+    def test_timeline_in_help(self, runner):
+        result = runner.invoke(cli, ["--help"])
+        assert "timeline" in result.output

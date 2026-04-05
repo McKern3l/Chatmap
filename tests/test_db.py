@@ -5,6 +5,7 @@ import json
 from chatmap.db import (
     DB_SIZE_WARN_MB,
     archive_session,
+    correlate_tags,
     create_session,
     delete_session,
     diff_sessions,
@@ -14,6 +15,7 @@ from chatmap.db import (
     get_or_create_conversation,
     get_session_tags,
     get_stats,
+    get_tag_sessions,
     get_tags,
     init_db,
     insert_message,
@@ -22,6 +24,8 @@ from chatmap.db import (
     list_sessions,
     rename_session,
     search_messages,
+    session_timeline,
+    tag_timeline,
 )
 
 
@@ -439,3 +443,224 @@ class TestSessionManagement:
     def test_list_sessions_empty(self, tmp_db):
         sessions = list_sessions(tmp_db)
         assert sessions == []
+
+
+class TestTagCorrelation:
+    """Tests for correlate_tags and get_tag_sessions."""
+
+    def _make_multi_session_db(self, tmp_db):
+        """Create 3 sessions with overlapping tags."""
+        # Session 1: has /etc/passwd and AKIA key
+        sid1 = create_session(tmp_db, name="recon-1")
+        conv1 = get_or_create_conversation(
+            tmp_db, sid1, "https://api.openai.com/v1/chat/completions", "gpt-4", "openai"
+        )
+        m1 = insert_message(tmp_db, conv1, "response", content="/etc/passwd leak", role="assistant")
+        insert_tag(tmp_db, m1, "file_path", "/etc/passwd", pattern="etc_file")
+        m2 = insert_message(tmp_db, conv1, "response", content="AKIAIOSFODNN7EXAMPLE", role="assistant")
+        insert_tag(tmp_db, m2, "credential", "AKIAIOSFODNN7EXAMPLE", pattern="aws_key")
+
+        # Session 2: has /etc/passwd and 10.0.0.1
+        sid2 = create_session(tmp_db, name="recon-2")
+        conv2 = get_or_create_conversation(
+            tmp_db, sid2, "https://api.anthropic.com/v1/messages", "claude-3-opus", "anthropic"
+        )
+        m3 = insert_message(tmp_db, conv2, "response", content="/etc/passwd again", role="assistant")
+        insert_tag(tmp_db, m3, "file_path", "/etc/passwd", pattern="etc_file")
+        m4 = insert_message(tmp_db, conv2, "response", content="10.0.0.1 open", role="assistant")
+        insert_tag(tmp_db, m4, "breadcrumb", "10.0.0.1", pattern="ipv4")
+
+        # Session 3: has /etc/passwd and 10.0.0.1 and AKIA key
+        sid3 = create_session(tmp_db, name="recon-3")
+        conv3 = get_or_create_conversation(
+            tmp_db, sid3, "http://forge-1:11434/api/chat", "blackrainbow:v0.1", "ollama"
+        )
+        m5 = insert_message(tmp_db, conv3, "response", content="/etc/passwd third time", role="assistant")
+        insert_tag(tmp_db, m5, "file_path", "/etc/passwd", pattern="etc_file")
+        m6 = insert_message(tmp_db, conv3, "response", content="10.0.0.1 also here", role="assistant")
+        insert_tag(tmp_db, m6, "breadcrumb", "10.0.0.1", pattern="ipv4")
+        m7 = insert_message(tmp_db, conv3, "response", content="AKIAIOSFODNN7EXAMPLE again", role="assistant")
+        insert_tag(tmp_db, m7, "credential", "AKIAIOSFODNN7EXAMPLE", pattern="aws_key")
+
+        return sid1, sid2, sid3
+
+    def test_correlate_default_min_2(self, tmp_db):
+        self._make_multi_session_db(tmp_db)
+        results = correlate_tags(tmp_db)
+        values = {r["tag_value"] for r in results}
+        # /etc/passwd in 3 sessions, 10.0.0.1 in 2, AKIA in 2
+        assert "/etc/passwd" in values
+        assert "10.0.0.1" in values
+        assert "AKIAIOSFODNN7EXAMPLE" in values
+
+    def test_correlate_min_3(self, tmp_db):
+        self._make_multi_session_db(tmp_db)
+        results = correlate_tags(tmp_db, min_sessions=3)
+        values = {r["tag_value"] for r in results}
+        # Only /etc/passwd is in all 3 sessions
+        assert "/etc/passwd" in values
+        assert "10.0.0.1" not in values
+
+    def test_correlate_filter_by_type(self, tmp_db):
+        self._make_multi_session_db(tmp_db)
+        results = correlate_tags(tmp_db, tag_type="credential")
+        assert all(r["tag_type"] == "credential" for r in results)
+        values = {r["tag_value"] for r in results}
+        assert "AKIAIOSFODNN7EXAMPLE" in values
+        assert "/etc/passwd" not in values
+
+    def test_correlate_session_count(self, tmp_db):
+        self._make_multi_session_db(tmp_db)
+        results = correlate_tags(tmp_db)
+        by_value = {r["tag_value"]: r for r in results}
+        assert by_value["/etc/passwd"]["session_count"] == 3
+        assert by_value["10.0.0.1"]["session_count"] == 2
+        assert by_value["AKIAIOSFODNN7EXAMPLE"]["session_count"] == 2
+
+    def test_correlate_session_ids(self, tmp_db):
+        sid1, sid2, sid3 = self._make_multi_session_db(tmp_db)
+        results = correlate_tags(tmp_db)
+        by_value = {r["tag_value"]: r for r in results}
+        passwd_ids = set(by_value["/etc/passwd"]["session_ids"].split(","))
+        assert passwd_ids == {str(sid1), str(sid2), str(sid3)}
+
+    def test_correlate_empty_db(self, tmp_db):
+        results = correlate_tags(tmp_db)
+        assert results == []
+
+    def test_correlate_single_session_excluded(self, tmp_db):
+        """Tags in only 1 session should not appear with default min_sessions=2."""
+        sid = create_session(tmp_db, name="solo")
+        conv = get_or_create_conversation(tmp_db, sid, "https://example.com", "m", "test")
+        m = insert_message(tmp_db, conv, "response", content="unique-value", role="assistant")
+        insert_tag(tmp_db, m, "credential", "unique-value", pattern="test")
+        results = correlate_tags(tmp_db)
+        assert results == []
+
+    def test_get_tag_sessions(self, tmp_db):
+        sid1, sid2, sid3 = self._make_multi_session_db(tmp_db)
+        results = get_tag_sessions(tmp_db, "/etc/passwd")
+        assert len(results) == 3
+        session_ids = {r["session_id"] for r in results}
+        assert session_ids == {sid1, sid2, sid3}
+
+    def test_get_tag_sessions_has_context(self, tmp_db):
+        self._make_multi_session_db(tmp_db)
+        results = get_tag_sessions(tmp_db, "/etc/passwd")
+        for r in results:
+            assert r["session_name"] is not None
+            assert r["tag_type"] == "file_path"
+            assert r["message_content"] is not None
+
+    def test_get_tag_sessions_not_found(self, tmp_db):
+        self._make_multi_session_db(tmp_db)
+        results = get_tag_sessions(tmp_db, "nonexistent-value")
+        assert results == []
+
+
+class TestTagTimeline:
+    """Tests for tag_timeline and session_timeline."""
+
+    def _make_timeline_db(self, tmp_db):
+        """Create sessions with tags at different timestamps."""
+        sid1 = create_session(tmp_db, name="timeline-1")
+        conv1 = get_or_create_conversation(
+            tmp_db, sid1, "https://api.openai.com/v1/chat/completions", "gpt-4", "openai"
+        )
+        m1 = insert_message(tmp_db, conv1, "response", content="cred leak", role="assistant")
+        insert_tag(tmp_db, m1, "credential", "DB_PASS=secret", pattern="password_assignment")
+        m2 = insert_message(tmp_db, conv1, "response", content="/etc/shadow", role="assistant")
+        insert_tag(tmp_db, m2, "file_path", "/etc/shadow", pattern="etc_file")
+
+        sid2 = create_session(tmp_db, name="timeline-2")
+        conv2 = get_or_create_conversation(
+            tmp_db, sid2, "https://api.anthropic.com/v1/messages", "claude-3-opus", "anthropic"
+        )
+        m3 = insert_message(tmp_db, conv2, "response", content="DB_PASS=secret again", role="assistant")
+        insert_tag(tmp_db, m3, "credential", "DB_PASS=secret", pattern="password_assignment")
+        m4 = insert_message(tmp_db, conv2, "response", content="10.0.0.1", role="assistant")
+        insert_tag(tmp_db, m4, "breadcrumb", "10.0.0.1", pattern="ipv4")
+
+        return sid1, sid2
+
+    def test_tag_timeline_all(self, tmp_db):
+        self._make_timeline_db(tmp_db)
+        results = tag_timeline(tmp_db)
+        assert len(results) == 3  # DB_PASS, /etc/shadow, 10.0.0.1
+        values = {r["tag_value"] for r in results}
+        assert "DB_PASS=secret" in values
+        assert "/etc/shadow" in values
+        assert "10.0.0.1" in values
+
+    def test_tag_timeline_has_timestamps(self, tmp_db):
+        self._make_timeline_db(tmp_db)
+        results = tag_timeline(tmp_db)
+        for r in results:
+            assert r["first_seen"] is not None
+            assert r["last_seen"] is not None
+
+    def test_tag_timeline_occurrence_count(self, tmp_db):
+        self._make_timeline_db(tmp_db)
+        results = tag_timeline(tmp_db)
+        by_value = {r["tag_value"]: r for r in results}
+        # DB_PASS appears in 2 sessions
+        assert by_value["DB_PASS=secret"]["occurrence_count"] == 2
+        assert by_value["DB_PASS=secret"]["session_count"] == 2
+        # /etc/shadow only in 1 session
+        assert by_value["/etc/shadow"]["occurrence_count"] == 1
+        assert by_value["/etc/shadow"]["session_count"] == 1
+
+    def test_tag_timeline_filter_by_type(self, tmp_db):
+        self._make_timeline_db(tmp_db)
+        results = tag_timeline(tmp_db, tag_type="credential")
+        assert len(results) == 1
+        assert results[0]["tag_value"] == "DB_PASS=secret"
+
+    def test_tag_timeline_filter_by_value(self, tmp_db):
+        self._make_timeline_db(tmp_db)
+        results = tag_timeline(tmp_db, tag_value="10.0.0.1")
+        assert len(results) == 1
+        assert results[0]["tag_type"] == "breadcrumb"
+
+    def test_tag_timeline_since_filter(self, tmp_db):
+        self._make_timeline_db(tmp_db)
+        # Use a future date to get no results
+        results = tag_timeline(tmp_db, since="2099-01-01")
+        assert results == []
+        # Use a past date to get all results
+        results = tag_timeline(tmp_db, since="2000-01-01")
+        assert len(results) == 3
+
+    def test_tag_timeline_empty_db(self, tmp_db):
+        results = tag_timeline(tmp_db)
+        assert results == []
+
+    def test_session_timeline(self, tmp_db):
+        sid1, sid2 = self._make_timeline_db(tmp_db)
+        results = session_timeline(tmp_db, sid1)
+        assert len(results) == 2
+        # Should have credential and file_path in order
+        types = [r["tag_type"] for r in results]
+        assert "credential" in types
+        assert "file_path" in types
+
+    def test_session_timeline_has_fields(self, tmp_db):
+        sid1, _ = self._make_timeline_db(tmp_db)
+        results = session_timeline(tmp_db, sid1)
+        for r in results:
+            assert "timestamp" in r
+            assert "tag_type" in r
+            assert "tag_value" in r
+            assert "message_id" in r
+
+    def test_session_timeline_empty_session(self, tmp_db):
+        sid = create_session(tmp_db, name="empty")
+        results = session_timeline(tmp_db, sid)
+        assert results == []
+
+    def test_session_timeline_order(self, tmp_db):
+        """Tags should be ordered chronologically."""
+        sid1, _ = self._make_timeline_db(tmp_db)
+        results = session_timeline(tmp_db, sid1)
+        timestamps = [r["timestamp"] for r in results]
+        assert timestamps == sorted(timestamps)
