@@ -1,8 +1,12 @@
 """Tests for SQLite storage layer."""
 
+import json
+
 from chatmap.db import (
     DB_SIZE_WARN_MB,
+    archive_session,
     create_session,
+    delete_session,
     diff_sessions,
     end_session,
     get_conversation_messages,
@@ -15,6 +19,8 @@ from chatmap.db import (
     insert_message,
     insert_tag,
     list_conversations,
+    list_sessions,
+    rename_session,
     search_messages,
 )
 
@@ -358,3 +364,78 @@ class TestDbSize:
 
     def test_db_size_warn_mb_constant(self):
         assert DB_SIZE_WARN_MB == 500
+
+
+class TestSessionManagement:
+    def _make_session_with_data(self, tmp_db):
+        """Create a session with conversations, messages, and tags."""
+        sid = create_session(tmp_db, name="mgmt-test")
+        cid = get_or_create_conversation(
+            tmp_db, sid, "https://api.openai.com/v1/chat/completions", "gpt-4", "openai"
+        )
+        mid1 = insert_message(tmp_db, cid, "request", content="Hello", role="user")
+        mid2 = insert_message(tmp_db, cid, "response", content="DB_PASS=secret", role="assistant")
+        insert_tag(tmp_db, mid2, "credential", "DB_PASS=secret", pattern="password_assignment")
+        return sid
+
+    def test_archive_session(self, tmp_db):
+        sid = self._make_session_with_data(tmp_db)
+        archive_session(tmp_db, sid)
+        row = tmp_db.execute("SELECT metadata FROM sessions WHERE id = ?", (sid,)).fetchone()
+        meta = json.loads(row["metadata"])
+        assert meta["archived"] is True
+
+    def test_archive_nonexistent_session(self, tmp_db):
+        # Should not raise
+        archive_session(tmp_db, 9999)
+
+    def test_delete_session_cascade(self, tmp_db):
+        sid = self._make_session_with_data(tmp_db)
+        # Verify data exists
+        assert tmp_db.execute("SELECT COUNT(*) AS c FROM conversations WHERE session_id = ?", (sid,)).fetchone()["c"] > 0
+        delete_session(tmp_db, sid)
+        # Everything should be gone
+        assert tmp_db.execute("SELECT COUNT(*) AS c FROM sessions WHERE id = ?", (sid,)).fetchone()["c"] == 0
+        assert tmp_db.execute("SELECT COUNT(*) AS c FROM conversations WHERE session_id = ?", (sid,)).fetchone()["c"] == 0
+        assert tmp_db.execute("SELECT COUNT(*) AS c FROM messages").fetchone()["c"] == 0
+        assert tmp_db.execute("SELECT COUNT(*) AS c FROM tags").fetchone()["c"] == 0
+
+    def test_delete_session_preserves_other_sessions(self, tmp_db):
+        sid1 = self._make_session_with_data(tmp_db)
+        sid2 = self._make_session_with_data(tmp_db)
+        delete_session(tmp_db, sid1)
+        assert tmp_db.execute("SELECT COUNT(*) AS c FROM sessions WHERE id = ?", (sid2,)).fetchone()["c"] == 1
+        assert tmp_db.execute("SELECT COUNT(*) AS c FROM conversations WHERE session_id = ?", (sid2,)).fetchone()["c"] == 1
+
+    def test_rename_session(self, tmp_db):
+        sid = create_session(tmp_db, name="old-name")
+        rename_session(tmp_db, sid, "new-name")
+        row = tmp_db.execute("SELECT name FROM sessions WHERE id = ?", (sid,)).fetchone()
+        assert row["name"] == "new-name"
+
+    def test_list_sessions(self, tmp_db):
+        self._make_session_with_data(tmp_db)
+        sessions = list_sessions(tmp_db)
+        assert len(sessions) == 1
+        assert sessions[0]["name"] == "mgmt-test"
+        assert sessions[0]["message_count"] == 2
+        assert sessions[0]["tag_count"] == 1
+
+    def test_list_sessions_excludes_archived(self, tmp_db):
+        sid1 = create_session(tmp_db, name="active")
+        sid2 = create_session(tmp_db, name="archived")
+        archive_session(tmp_db, sid2)
+        sessions = list_sessions(tmp_db)
+        assert len(sessions) == 1
+        assert sessions[0]["name"] == "active"
+
+    def test_list_sessions_include_archived(self, tmp_db):
+        sid1 = create_session(tmp_db, name="active")
+        sid2 = create_session(tmp_db, name="archived")
+        archive_session(tmp_db, sid2)
+        sessions = list_sessions(tmp_db, include_archived=True)
+        assert len(sessions) == 2
+
+    def test_list_sessions_empty(self, tmp_db):
+        sessions = list_sessions(tmp_db)
+        assert sessions == []

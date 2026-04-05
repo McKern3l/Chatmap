@@ -3,7 +3,7 @@
 <p align="center">
 <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.10+-blue.svg" alt="Python 3.10+"></a>
 <a href="https://opensource.org/licenses/MIT"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License: MIT"></a>
-<a href="#"><img src="https://img.shields.io/badge/version-0.4.0-orange.svg" alt="Version"></a>
+<a href="#"><img src="https://img.shields.io/badge/version-0.5.0-orange.svg" alt="Version"></a>
 </p>
 
 <p align="center">
@@ -68,6 +68,8 @@ That's it. No config files, no external databases. SQLite + FTS5 handles everyth
 | `export` | Export evidence as markdown, JSON, or CSV (`-f json\|csv\|markdown`) |
 | `diff` | Compare tag profiles across two capture sessions |
 | `stats` | Summary dashboard with database size and tag breakdown |
+| `sessions` | Manage capture sessions — list, archive, delete, rename |
+| `mcp` | Start MCP server (JSON-RPC over stdio) for Claude Code integration |
 
 ## Supported Providers
 
@@ -148,7 +150,7 @@ sessions ──┐
 python3 -m pytest tests/ -v
 ```
 
-323 tests across 8 modules. Tests use real SQLite databases via `tmp_path` (no DB mocking). Mitmproxy flows are mocked. Sample API payloads in `tests/conftest.py`.
+368 tests across 11 modules. Tests use real SQLite databases via `tmp_path` (no DB mocking). Mitmproxy flows are mocked. Sample API payloads in `tests/conftest.py`.
 
 ## Examples
 

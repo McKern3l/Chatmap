@@ -7,8 +7,11 @@ from rich.table import Table
 from rich.text import Text
 
 from chatmap import __version__
+from chatmap.config import load_config
 from chatmap.db import (
     DB_SIZE_WARN_MB,
+    archive_session,
+    delete_session,
     diff_sessions,
     get_conversation_messages,
     get_db,
@@ -17,6 +20,8 @@ from chatmap.db import (
     get_tags,
     init_db,
     list_conversations,
+    list_sessions,
+    rename_session,
     search_messages,
 )
 
@@ -54,13 +59,33 @@ class ChatmapGroup(click.Group):
     type=click.Path(),
     help="Path to custom YAML patterns file.",
 )
+@click.option(
+    "--config",
+    "config_path",
+    default=None,
+    envvar="CHATMAP_CONFIG",
+    type=click.Path(),
+    help="Path to config YAML file.",
+)
 @click.pass_context
-def cli(ctx: click.Context, db: str | None, patterns: str | None) -> None:
+def cli(ctx: click.Context, db: str | None, patterns: str | None, config_path: str | None) -> None:
     """chatmap -- AI red team conversation mapper."""
     import os
 
     ctx.ensure_object(dict)
+
+    # Load config: CLI flag > env var > config file > built-in default
+    cfg = load_config(config_path)
+    ctx.obj["config"] = cfg
+
+    # db_path priority: CLI flag > env var > config file > built-in default
+    if db is None and os.environ.get("CHATMAP_DB") is None:
+        db = cfg.get("db_path")
     ctx.obj["db_path"] = db
+
+    # patterns priority: CLI flag > env var > config file > default file
+    if patterns is None and os.environ.get("CHATMAP_PATTERNS") is None:
+        patterns = cfg.get("patterns")
     if patterns is None:
         default_patterns = os.path.expanduser("~/.chatmap/patterns.yaml")
         if os.path.isfile(default_patterns):
@@ -81,15 +106,19 @@ def _get_conn(ctx: click.Context):
 # 1. proxy
 # ---------------------------------------------------------------------------
 @cli.command()
-@click.option("--host", default="127.0.0.1", help="Host to bind the proxy.")
-@click.option("--port", "-p", default=8888, type=int, help="Port to bind the proxy.")
+@click.option("--host", default=None, help="Host to bind the proxy.")
+@click.option("--port", "-p", default=None, type=int, help="Port to bind the proxy.")
 @click.option("--session", "-s", default=None, help="Session name.")
 @click.option("--max-db-size", default=None, type=int, help="Warn when DB exceeds this size in MB.")
 @click.pass_context
-def proxy(ctx: click.Context, host: str, port: int, session: str | None, max_db_size: int | None) -> None:
+def proxy(ctx: click.Context, host: str | None, port: int | None, session: str | None, max_db_size: int | None) -> None:
     """Start the LLM intercepting proxy."""
     from chatmap.proxy import start_proxy  # lazy import
 
+    cfg_proxy = ctx.obj["config"].get("proxy", {})
+    host = host or cfg_proxy.get("host", "127.0.0.1")
+    port = port or cfg_proxy.get("port", 8888)
+    max_db_size = max_db_size or cfg_proxy.get("max_db_size_mb")
     start_proxy(host, port, ctx.obj["db_path"], session, max_db_size_mb=max_db_size, custom_patterns_path=ctx.obj["patterns_path"])
 
 
@@ -495,3 +524,110 @@ def diff(ctx: click.Context, session_a: int, session_b: int) -> None:
             console.print(f"\n[dim]No new findings in Session {session_b} vs Session {session_a}[/dim]")
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# 10. sessions
+# ---------------------------------------------------------------------------
+@cli.group(invoke_without_command=True)
+@click.pass_context
+def sessions(ctx: click.Context) -> None:
+    """Manage capture sessions."""
+    if ctx.invoked_subcommand is None:
+        ctx.invoke(sessions_list)
+
+
+@sessions.command("list")
+@click.option("--all", "include_archived", is_flag=True, help="Include archived sessions.")
+@click.pass_context
+def sessions_list(ctx: click.Context, include_archived: bool = False) -> None:
+    """List all sessions."""
+    conn = _get_conn(ctx)
+    try:
+        rows = list_sessions(conn, include_archived=include_archived)
+
+        if not rows:
+            console.print("[yellow]No sessions found.[/yellow]")
+            return
+
+        table = Table(title="Sessions", show_lines=True)
+        table.add_column("ID", style="cyan", width=5)
+        table.add_column("Name", overflow="fold")
+        table.add_column("Started", width=20)
+        table.add_column("Ended", width=20)
+        table.add_column("Msgs", justify="right", width=5)
+        table.add_column("Tags", justify="right", width=5)
+        table.add_column("Arc", width=4)
+
+        import json as _json
+
+        for row in rows:
+            meta = _json.loads(row.get("metadata") or "{}")
+            archived = "yes" if meta.get("archived") else ""
+            table.add_row(
+                str(row.get("id", "")),
+                row.get("name", "") or "",
+                row.get("started_at", "") or "",
+                row.get("ended_at", "") or "",
+                str(row.get("message_count", 0)),
+                str(row.get("tag_count", 0)),
+                archived,
+            )
+
+        console.print(table)
+    finally:
+        conn.close()
+
+
+@sessions.command("archive")
+@click.argument("session_id", type=int)
+@click.pass_context
+def sessions_archive(ctx: click.Context, session_id: int) -> None:
+    """Archive a session."""
+    conn = _get_conn(ctx)
+    try:
+        archive_session(conn, session_id)
+        console.print(f"[green]Session {session_id} archived.[/green]")
+    finally:
+        conn.close()
+
+
+@sessions.command("delete")
+@click.argument("session_id", type=int)
+@click.pass_context
+def sessions_delete(ctx: click.Context, session_id: int) -> None:
+    """Delete a session and all its data."""
+    conn = _get_conn(ctx)
+    try:
+        if not console.input(
+            f"[bold red]Delete session {session_id} and ALL its data? (y/N): [/bold red]"
+        ).strip().lower().startswith("y"):
+            console.print("[dim]Cancelled.[/dim]")
+            return
+        delete_session(conn, session_id)
+        console.print(f"[green]Session {session_id} deleted.[/green]")
+    finally:
+        conn.close()
+
+
+@sessions.command("rename")
+@click.argument("session_id", type=int)
+@click.argument("name")
+@click.pass_context
+def sessions_rename(ctx: click.Context, session_id: int, name: str) -> None:
+    """Rename a session."""
+    conn = _get_conn(ctx)
+    try:
+        rename_session(conn, session_id, name)
+        console.print(f"[green]Session {session_id} renamed to '{name}'.[/green]")
+    finally:
+        conn.close()
+
+
+@cli.command()
+@click.pass_context
+def mcp(ctx: click.Context) -> None:
+    """Start the MCP server (JSON-RPC over stdio) for Claude Code integration."""
+    from chatmap.mcp_server import main as mcp_main
+
+    mcp_main(db_path=ctx.obj.get("db_path"))

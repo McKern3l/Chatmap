@@ -93,14 +93,14 @@ class TestCLIBasics:
         result = runner.invoke(cli, ["--version"])
         assert result.exit_code == 0
         assert "chatmap" in result.output
-        assert "0.4.0" in result.output
+        assert "0.5.0" in result.output
 
     def test_help_shows_all_commands(self, runner):
         result = runner.invoke(cli, ["--help"])
         assert result.exit_code == 0
         assert "chatmap" in result.output
-        # All 9 commands should appear
-        for cmd in ["proxy", "import", "search", "list", "show", "tags", "export", "stats", "diff"]:
+        # All 10 commands should appear
+        for cmd in ["proxy", "import", "search", "list", "show", "tags", "export", "stats", "diff", "sessions"]:
             assert cmd in result.output
 
     def test_help_shows_banner(self, runner):
@@ -561,3 +561,70 @@ class TestPatternsOption:
                 assert result.exit_code == 0
                 call_kwargs = mock_importer.import_file.call_args
                 assert call_kwargs[1].get("custom_patterns_path") == str(patterns_file)
+
+
+# ---------------------------------------------------------------------------
+# sessions command
+# ---------------------------------------------------------------------------
+
+
+class TestSessionsCommand:
+    def test_sessions_list(self, runner, db_path):
+        result = runner.invoke(cli, ["--db", db_path, "sessions", "list"])
+        assert result.exit_code == 0
+        assert "Sessions" in result.output
+        # Session ID 1 should appear in the table
+        assert "1" in result.output
+
+    def test_sessions_default_subcommand(self, runner, db_path):
+        """Running `sessions` without subcommand should list sessions."""
+        result = runner.invoke(cli, ["--db", db_path, "sessions"])
+        assert result.exit_code == 0
+        assert "Sessions" in result.output
+
+    def test_sessions_list_empty(self, runner, tmp_path):
+        empty_db = str(tmp_path / "empty.db")
+        result = runner.invoke(cli, ["--db", empty_db, "sessions", "list"])
+        assert result.exit_code == 0
+        assert "No sessions" in result.output
+
+    def test_sessions_archive(self, runner, db_path):
+        result = runner.invoke(cli, ["--db", db_path, "sessions", "archive", "1"])
+        assert result.exit_code == 0
+        assert "archived" in result.output
+
+    def test_sessions_rename(self, runner, db_path):
+        result = runner.invoke(cli, ["--db", db_path, "sessions", "rename", "1", "new-name"])
+        assert result.exit_code == 0
+        assert "new-name" in result.output
+
+    def test_sessions_delete_confirm(self, runner, db_path):
+        result = runner.invoke(cli, ["--db", db_path, "sessions", "delete", "1"], input="y\n")
+        assert result.exit_code == 0
+        assert "deleted" in result.output.lower()
+
+    def test_sessions_delete_cancel(self, runner, db_path):
+        result = runner.invoke(cli, ["--db", db_path, "sessions", "delete", "1"], input="n\n")
+        assert result.exit_code == 0
+        assert "Cancelled" in result.output
+
+
+# ---------------------------------------------------------------------------
+# config option
+# ---------------------------------------------------------------------------
+
+
+class TestConfigOption:
+    def test_config_in_help(self, runner):
+        result = runner.invoke(cli, ["--help"])
+        assert "--config" in result.output
+
+    def test_config_file_sets_db_path(self, runner, tmp_path):
+        """Config file db_path is used when no --db or env var given."""
+        db_path = str(tmp_path / "from_config.db")
+        config_file = tmp_path / "config.yaml"
+        config_file.write_text(f"db_path: {db_path}\n")
+
+        result = runner.invoke(cli, ["--config", str(config_file), "stats"])
+        assert result.exit_code == 0
+        assert "Sessions" in result.output

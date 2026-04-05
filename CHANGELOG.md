@@ -2,6 +2,19 @@
 
 All notable changes to Chatmap will be documented in this file.
 
+## [0.5.0] - 2026-04-05
+
+Session management, config file, MCP server, integration tests.
+
+### Added
+
+- **Session management** — `chatmap sessions` command group: list, archive, delete (cascade), rename. Archive hides sessions from default list without deleting data.
+- **Config file** — `~/.chatmap/config.yaml` for persistent defaults (db_path, proxy host/port/max_db_size, patterns path). Priority: CLI flag > env var > config > built-in. New `--config` global flag. Graceful without PyYAML.
+- **MCP server** — `chatmap mcp` starts a JSON-RPC 2.0 server over stdio exposing 6 tools: chatmap_search, chatmap_tags, chatmap_stats, chatmap_sessions, chatmap_show, chatmap_diff. Drop-in Claude Code integration via .mcp.json.
+- **Integration tests** — full pipeline tests (capture → tag → search → export) and cross-session import → diff pipeline
+- **Dogfood script** — `scripts/dogfood_ollama.sh` with curl examples for real Ollama traffic through proxy
+- 45 new tests (323 → 368)
+
 ## [0.4.0] - 2026-04-05
 
 New features: session diffing, multi-format export, custom tagger patterns, DB size awareness.

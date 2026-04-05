@@ -384,6 +384,75 @@ def diff_sessions(
     }
 
 
+def archive_session(conn: sqlite3.Connection, session_id: int) -> None:
+    """Mark a session as archived via its metadata JSON."""
+    row = conn.execute(
+        "SELECT metadata FROM sessions WHERE id = ?", (session_id,)
+    ).fetchone()
+    if row is None:
+        return
+    meta = json.loads(row["metadata"] or "{}")
+    meta["archived"] = True
+    conn.execute(
+        "UPDATE sessions SET metadata = ? WHERE id = ?",
+        (json.dumps(meta), session_id),
+    )
+    conn.commit()
+
+
+def delete_session(conn: sqlite3.Connection, session_id: int) -> None:
+    """CASCADE delete a session: tags → messages → conversations → session."""
+    # Delete tags via messages via conversations
+    conn.execute(
+        """DELETE FROM tags WHERE message_id IN (
+               SELECT m.id FROM messages m
+               JOIN conversations c ON c.id = m.conversation_id
+               WHERE c.session_id = ?)""",
+        (session_id,),
+    )
+    # Delete messages via conversations
+    conn.execute(
+        """DELETE FROM messages WHERE conversation_id IN (
+               SELECT id FROM conversations WHERE session_id = ?)""",
+        (session_id,),
+    )
+    # Delete conversations
+    conn.execute("DELETE FROM conversations WHERE session_id = ?", (session_id,))
+    # Delete session
+    conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+    conn.commit()
+
+
+def rename_session(conn: sqlite3.Connection, session_id: int, new_name: str) -> None:
+    """Rename a session."""
+    conn.execute(
+        "UPDATE sessions SET name = ? WHERE id = ?", (new_name, session_id)
+    )
+    conn.commit()
+
+
+def list_sessions(
+    conn: sqlite3.Connection, include_archived: bool = False
+) -> list[dict]:
+    """Return all sessions with message and tag counts."""
+    sql = """
+        SELECT s.*,
+               (SELECT COUNT(*) FROM messages m
+                JOIN conversations c ON c.id = m.conversation_id
+                WHERE c.session_id = s.id) AS message_count,
+               (SELECT COUNT(*) FROM tags t
+                JOIN messages m ON m.id = t.message_id
+                JOIN conversations c ON c.id = m.conversation_id
+                WHERE c.session_id = s.id) AS tag_count
+        FROM sessions s
+    """
+    if not include_archived:
+        sql += " WHERE json_extract(s.metadata, '$.archived') IS NOT 1"
+    sql += " ORDER BY s.started_at DESC"
+    rows = conn.execute(sql).fetchall()
+    return [dict(r) for r in rows]
+
+
 DB_SIZE_WARN_MB = 500
 
 
