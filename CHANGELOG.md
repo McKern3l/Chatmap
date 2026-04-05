@@ -2,6 +2,24 @@
 
 All notable changes to Chatmap will be documented in this file.
 
+## [0.3.0] - 2026-04-05
+
+UX polish and generalized overlap suppression.
+
+### Added
+
+- FTS5 query error handling — catches OperationalError, displays user-friendly hint about special characters
+- Import tag count — shows detected tags alongside message/conversation counts
+- `_plural()` helper for correct singular/plural in all user-facing output
+- Generalized overlap suppression — any tag inside a higher-priority tag's span is suppressed (replaces hardcoded email check)
+- Priority system derived from TAG_PATTERNS iteration order (credential > file_path > error > breadcrumb > sensitive)
+
+### Fixed
+
+- "1 conversations" grammar throughout CLI
+- Tags value column truncation — uses overflow=fold for readable JWTs and connection strings
+- List endpoint column collapse on narrow terminals — min_width=20
+
 ## [0.2.0] - 2026-04-05
 
 Security hardening and tagger precision from hivemind audit + dogfood session.
