@@ -9,6 +9,8 @@ import sqlite3
 
 from chatmap.db import get_conversation_messages, get_tags, list_conversations
 
+ExportFormat = str  # "markdown", "json", "csv"
+
 
 def _get_conversation_meta(conn: sqlite3.Connection, conversation_id: int) -> dict | None:
     """Fetch conversation metadata."""
@@ -295,3 +297,45 @@ def export_csv(
                 ])
 
     return output.getvalue()
+
+
+def export_session(
+    conn: sqlite3.Connection,
+    session_id: int,
+    tag_filter: str | None = None,
+    fmt: str = "markdown",
+) -> str:
+    """Export ALL conversations in a session.
+
+    Args:
+        conn: Database connection.
+        session_id: Session ID to export.
+        tag_filter: If set, only include messages with tags of this type.
+        fmt: Export format — "markdown", "json", or "csv".
+
+    Returns:
+        Formatted string in the requested format.
+    """
+    convs = list_conversations(conn, session_id=session_id)
+    conversation_ids = [c["id"] for c in convs]
+
+    if not conversation_ids:
+        if fmt == "json":
+            return json.dumps({"conversations": []}, indent=2)
+        elif fmt == "csv":
+            output = io.StringIO()
+            writer = csv.writer(output)
+            writer.writerow([
+                "conversation_id", "message_id", "direction", "role", "content",
+                "tag_type", "tag_value", "pattern", "confidence",
+            ])
+            return output.getvalue()
+        else:
+            return ""
+
+    if fmt == "json":
+        return export_json(conn, conversation_ids, tag_filter=tag_filter)
+    elif fmt == "csv":
+        return export_csv(conn, conversation_ids, tag_filter=tag_filter)
+    else:
+        return export_multiple(conn, conversation_ids, tag_filter=tag_filter)

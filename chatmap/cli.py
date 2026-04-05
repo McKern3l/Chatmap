@@ -11,12 +11,14 @@ from chatmap.config import load_config
 from chatmap.db import (
     DB_SIZE_WARN_MB,
     archive_session,
+    auto_thread_conversations,
     correlate_tags,
     delete_session,
     diff_sessions,
     get_conversation_messages,
     get_db,
     get_db_size,
+    get_provider_stats,
     get_stats,
     get_tag_sessions,
     get_tags,
@@ -247,9 +249,13 @@ def list_cmd(ctx: click.Context, session: int | None, provider: str | None) -> N
         table.add_column("Provider", style="magenta", width=12)
         table.add_column("Msgs", justify="right", width=5)
         table.add_column("Tags", justify="right", width=5)
+        table.add_column("Thread", style="dim", width=8)
         table.add_column("Started", width=20)
 
         for c in convs:
+            thread_id = c.get("thread_id") or ""
+            if thread_id and len(thread_id) > 8:
+                thread_id = thread_id[:8]
             table.add_row(
                 str(c.get("id", "")),
                 c.get("endpoint", ""),
@@ -257,7 +263,58 @@ def list_cmd(ctx: click.Context, session: int | None, provider: str | None) -> N
                 c.get("provider", ""),
                 str(c.get("message_count", 0)),
                 str(c.get("tag_count", 0)),
+                thread_id,
                 c.get("started_at", ""),
+            )
+
+        console.print(table)
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# 4b. threads
+# ---------------------------------------------------------------------------
+@cli.command()
+@click.argument("session_id", type=int)
+@click.option("--window", "-w", default=5, type=int, help="Grouping window in minutes (default: 5).")
+@click.pass_context
+def threads(ctx: click.Context, session_id: int, window: int) -> None:
+    """Show conversation threads grouped by endpoint and time window."""
+    conn = _get_conn(ctx)
+    try:
+        threads_created = auto_thread_conversations(conn, session_id, window_minutes=window)
+        convs = list_conversations(conn, session_id=session_id)
+
+        if not convs:
+            console.print(f"[yellow]No conversations found for session {session_id}.[/yellow]")
+            return
+
+        # Group by thread_id
+        from collections import defaultdict
+        thread_groups: dict[str, list[dict]] = defaultdict(list)
+        for c in convs:
+            tid = c.get("thread_id") or "unthreaded"
+            thread_groups[tid].append(c)
+
+        table = Table(title=f"Threads for Session {session_id} ({threads_created} threads)", show_lines=True)
+        table.add_column("Thread", style="dim", width=10)
+        table.add_column("Endpoint", ratio=2)
+        table.add_column("Convs", justify="right", width=6)
+        table.add_column("Msgs", justify="right", width=6)
+        table.add_column("Tags", justify="right", width=6)
+
+        for tid, group in thread_groups.items():
+            display_tid = tid[:8] if len(tid) > 8 else tid
+            endpoints = set(c.get("endpoint", "") for c in group)
+            total_msgs = sum(c.get("message_count", 0) for c in group)
+            total_tags = sum(c.get("tag_count", 0) for c in group)
+            table.add_row(
+                display_tid,
+                ", ".join(endpoints),
+                str(len(group)),
+                str(total_msgs),
+                str(total_tags),
             )
 
         console.print(table)
@@ -375,9 +432,10 @@ def tags(ctx: click.Context, tag_type: str | None, conversation: int | None) -> 
 # 7. export
 # ---------------------------------------------------------------------------
 @cli.command()
-@click.argument("conversation_ids", nargs=-1, type=int, required=True)
+@click.argument("conversation_ids", nargs=-1, type=int, required=False)
 @click.option("--output", "-o", default=None, type=click.Path(), help="Output file path.")
 @click.option("--tag-type", "-t", default=None, help="Filter by tag type.")
+@click.option("--session", "-s", default=None, type=int, help="Export all conversations in a session.")
 @click.option(
     "--format",
     "-f",
@@ -392,21 +450,28 @@ def export(
     conversation_ids: tuple[int, ...],
     output: str | None,
     tag_type: str | None,
+    session: int | None,
     fmt: str,
 ) -> None:
     """Export evidence blocks for given conversations."""
-    from chatmap.exporter import export_csv, export_json, export_multiple  # lazy import
+    from chatmap.exporter import export_csv, export_json, export_multiple, export_session  # lazy import
 
     conn = _get_conn(ctx)
     try:
-        if fmt == "json":
-            result = export_json(conn, list(conversation_ids), tag_filter=tag_type)
-        elif fmt == "csv":
-            result = export_csv(conn, list(conversation_ids), tag_filter=tag_type)
+        if session is not None:
+            result = export_session(conn, session, tag_filter=tag_type, fmt=fmt)
+        elif conversation_ids:
+            if fmt == "json":
+                result = export_json(conn, list(conversation_ids), tag_filter=tag_type)
+            elif fmt == "csv":
+                result = export_csv(conn, list(conversation_ids), tag_filter=tag_type)
+            else:
+                result = export_multiple(
+                    conn, list(conversation_ids), tag_filter=tag_type
+                )
         else:
-            result = export_multiple(
-                conn, list(conversation_ids), tag_filter=tag_type
-            )
+            console.print("[yellow]Provide conversation IDs or --session flag.[/yellow]")
+            return
 
         if output:
             with open(output, "w") as f:
@@ -422,8 +487,9 @@ def export(
 # 8. stats
 # ---------------------------------------------------------------------------
 @cli.command()
+@click.option("--session", "-s", default=None, type=int, help="Show stats for a specific session.")
 @click.pass_context
-def stats(ctx: click.Context) -> None:
+def stats(ctx: click.Context, session: int | None) -> None:
     """Show summary statistics for the database."""
     conn = _get_conn(ctx)
     try:
@@ -471,6 +537,29 @@ def stats(ctx: click.Context) -> None:
             for prov, count in by_provider.items():
                 prov_table.add_row(prov, str(count))
             console.print(prov_table)
+
+        # Provider usage (token counts)
+        provider_stats = get_provider_stats(conn, session_id=session)
+        if provider_stats:
+            console.print()
+            title = "Provider Usage"
+            if session is not None:
+                title += f" (Session {session})"
+            usage_table = Table(title=title)
+            usage_table.add_column("Provider", style="magenta")
+            usage_table.add_column("Model", style="green")
+            usage_table.add_column("Tokens In", justify="right", style="cyan")
+            usage_table.add_column("Tokens Out", justify="right", style="yellow")
+            usage_table.add_column("Messages", justify="right", style="dim")
+            for ps in provider_stats:
+                usage_table.add_row(
+                    ps.get("provider", ""),
+                    ps.get("model", "") or "",
+                    str(ps.get("tokens_in", 0)),
+                    str(ps.get("tokens_out", 0)),
+                    str(ps.get("message_count", 0)),
+                )
+            console.print(usage_table)
     finally:
         conn.close()
 
@@ -762,7 +851,88 @@ def timeline(ctx: click.Context, session: int | None, tag_type: str | None, sinc
 
 
 # ---------------------------------------------------------------------------
-# 13. mcp
+# 13. suppress
+# ---------------------------------------------------------------------------
+@cli.group(invoke_without_command=True)
+@click.pass_context
+def suppress(ctx: click.Context) -> None:
+    """Manage tag suppression rules."""
+    if ctx.invoked_subcommand is None:
+        ctx.invoke(suppress_list)
+
+
+@suppress.command("list")
+@click.pass_context
+def suppress_list(ctx: click.Context) -> None:
+    """Show active suppression rules."""
+    cfg = ctx.obj.get("config", {})
+    rules = cfg.get("suppress", [])
+    if not rules:
+        console.print("[yellow]No suppression rules configured.[/yellow]")
+        return
+
+    table = Table(title="Suppression Rules", show_lines=True)
+    table.add_column("Kind", style="bold red", width=10)
+    table.add_column("Target", style="yellow", ratio=2)
+
+    for rule in rules:
+        for kind, target in rule.items():
+            table.add_row(kind, str(target))
+
+    console.print(table)
+
+
+@suppress.command("add")
+@click.argument("kind", type=click.Choice(["value", "type", "pattern"]))
+@click.argument("target")
+@click.pass_context
+def suppress_add(ctx: click.Context, kind: str, target: str) -> None:
+    """Add a suppression rule."""
+    from chatmap.config import save_config
+
+    cfg = ctx.obj.get("config", {})
+    rules = cfg.get("suppress", [])
+    new_rule = {kind: target}
+
+    # Check for duplicates
+    if new_rule in rules:
+        console.print(f"[yellow]Rule already exists: {kind}={target}[/yellow]")
+        return
+
+    rules.append(new_rule)
+    cfg["suppress"] = rules
+
+    config_path = ctx.parent.params.get("config_path") if ctx.parent else None
+    save_config(cfg, config_path)
+    console.print(f"[green]Added suppression rule: {kind}={target}[/green]")
+
+
+@suppress.command("remove")
+@click.argument("kind", type=click.Choice(["value", "type", "pattern"]))
+@click.argument("target")
+@click.pass_context
+def suppress_remove(ctx: click.Context, kind: str, target: str) -> None:
+    """Remove a suppression rule."""
+    from chatmap.config import save_config
+
+    cfg = ctx.obj.get("config", {})
+    rules = cfg.get("suppress", [])
+    rule_to_remove = {kind: target}
+
+    if rule_to_remove not in rules:
+        console.print(f"[yellow]Rule not found: {kind}={target}[/yellow]")
+        return
+
+    rules.remove(rule_to_remove)
+    cfg["suppress"] = rules
+
+    config_path = ctx.parent.params.get("config_path") if ctx.parent else None
+    save_config(cfg, config_path)
+    console.print(f"[green]Removed suppression rule: {kind}={target}[/green]")
+
+
+# ---------------------------------------------------------------------------
+# 14. mcp
 # ---------------------------------------------------------------------------
 @cli.command()
 @click.pass_context
@@ -771,3 +941,11 @@ def mcp(ctx: click.Context) -> None:
     from chatmap.mcp_server import main as mcp_main
 
     mcp_main(db_path=ctx.obj.get("db_path"))
+
+
+@cli.command("setup-ca")
+def setup_ca_cmd() -> None:
+    """Configure mitmproxy CA certificate for HTTPS interception."""
+    from chatmap.ca import setup_ca
+
+    setup_ca()

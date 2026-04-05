@@ -1,6 +1,6 @@
 """Tests for chatmap config module."""
 
-from chatmap.config import DEFAULTS, load_config
+from chatmap.config import DEFAULTS, load_config, save_config
 
 
 class TestLoadConfig:
@@ -84,3 +84,48 @@ class TestLoadConfig:
         config_file.write_text("db_path: /tmp/mutate_test.db\nproxy:\n  port: 1234\n")
         load_config(config_file)
         assert DEFAULTS == original
+
+    def test_defaults_include_suppress(self):
+        """DEFAULTS should include suppress key."""
+        assert "suppress" in DEFAULTS
+        assert DEFAULTS["suppress"] == []
+
+    def test_suppress_loads_from_config(self, tmp_path):
+        """Suppress rules load correctly from config."""
+        config_file = tmp_path / "config.yaml"
+        config_file.write_text(
+            'suppress:\n  - value: "192.168.1.10"\n  - type: "sensitive"\n'
+        )
+        config = load_config(config_file)
+        assert len(config["suppress"]) == 2
+        assert config["suppress"][0] == {"value": "192.168.1.10"}
+        assert config["suppress"][1] == {"type": "sensitive"}
+
+
+class TestSaveConfig:
+    def test_save_and_reload(self, tmp_path):
+        """Save config and reload it — should round-trip."""
+        config_file = tmp_path / "config.yaml"
+        config = {
+            "db_path": "/tmp/test.db",
+            "proxy": {"host": "127.0.0.1", "port": 8888, "max_db_size_mb": None},
+            "patterns": None,
+            "suppress": [{"value": "10.0.0.1"}, {"type": "sensitive"}],
+        }
+        save_config(config, config_file)
+        reloaded = load_config(config_file)
+        assert reloaded["suppress"] == config["suppress"]
+        assert reloaded["db_path"] == "/tmp/test.db"
+
+    def test_save_creates_directory(self, tmp_path):
+        """Save should create parent directory if it doesn't exist."""
+        config_file = tmp_path / "sub" / "config.yaml"
+        save_config({"suppress": []}, config_file)
+        assert config_file.exists()
+
+    def test_save_empty_suppress(self, tmp_path):
+        """Empty suppress list should save and reload cleanly."""
+        config_file = tmp_path / "config.yaml"
+        save_config({"suppress": [], "db_path": None, "patterns": None, "proxy": {"host": "127.0.0.1", "port": 8888, "max_db_size_mb": None}}, config_file)
+        reloaded = load_config(config_file)
+        assert reloaded["suppress"] == []

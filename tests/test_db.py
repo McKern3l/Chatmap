@@ -5,6 +5,7 @@ import json
 from chatmap.db import (
     DB_SIZE_WARN_MB,
     archive_session,
+    auto_thread_conversations,
     correlate_tags,
     create_session,
     delete_session,
@@ -13,6 +14,7 @@ from chatmap.db import (
     get_conversation_messages,
     get_db_size,
     get_or_create_conversation,
+    get_provider_stats,
     get_session_tags,
     get_stats,
     get_tag_sessions,
@@ -664,3 +666,159 @@ class TestTagTimeline:
         results = session_timeline(tmp_db, sid1)
         timestamps = [r["timestamp"] for r in results]
         assert timestamps == sorted(timestamps)
+
+
+class TestConversationThreading:
+    """Tests for auto_thread_conversations."""
+
+    def _make_threading_db(self, tmp_db):
+        """Create a session with conversations for threading tests."""
+        sid = create_session(tmp_db, name="thread-test")
+
+        # Two conversations to same endpoint (should be grouped)
+        conv1 = get_or_create_conversation(
+            tmp_db, sid, "https://api.openai.com/v1/chat/completions", "gpt-4", "openai"
+        )
+        insert_message(tmp_db, conv1, "request", content="Hello", role="user")
+
+        # Force a different model to create a second conversation to the same endpoint
+        conv2 = get_or_create_conversation(
+            tmp_db, sid, "https://api.openai.com/v1/chat/completions", "gpt-4-turbo", "openai"
+        )
+        insert_message(tmp_db, conv2, "request", content="Hi again", role="user")
+
+        # Different endpoint (should be separate thread)
+        conv3 = get_or_create_conversation(
+            tmp_db, sid, "https://api.anthropic.com/v1/messages", "claude-3-opus", "anthropic"
+        )
+        insert_message(tmp_db, conv3, "request", content="Different provider", role="user")
+
+        return sid, conv1, conv2, conv3
+
+    def test_auto_thread_creates_threads(self, tmp_db):
+        sid, _, _, _ = self._make_threading_db(tmp_db)
+        threads_created = auto_thread_conversations(tmp_db, sid)
+        assert threads_created >= 2  # At least openai + anthropic endpoints
+
+    def test_auto_thread_assigns_thread_ids(self, tmp_db):
+        sid, _, _, _ = self._make_threading_db(tmp_db)
+        auto_thread_conversations(tmp_db, sid)
+        convs = list_conversations(tmp_db, session_id=sid)
+        for c in convs:
+            assert c["thread_id"] is not None
+
+    def test_same_endpoint_same_thread(self, tmp_db):
+        sid, conv1, conv2, _ = self._make_threading_db(tmp_db)
+        auto_thread_conversations(tmp_db, sid, window_minutes=60)
+        convs = list_conversations(tmp_db, session_id=sid)
+        by_id = {c["id"]: c for c in convs}
+        # conv1 and conv2 are same endpoint, should share thread (within window)
+        assert by_id[conv1]["thread_id"] == by_id[conv2]["thread_id"]
+
+    def test_different_endpoint_different_thread(self, tmp_db):
+        sid, conv1, _, conv3 = self._make_threading_db(tmp_db)
+        auto_thread_conversations(tmp_db, sid)
+        convs = list_conversations(tmp_db, session_id=sid)
+        by_id = {c["id"]: c for c in convs}
+        # Different endpoints should have different threads
+        assert by_id[conv1]["thread_id"] != by_id[conv3]["thread_id"]
+
+    def test_empty_session(self, tmp_db):
+        sid = create_session(tmp_db, name="empty-thread")
+        threads = auto_thread_conversations(tmp_db, sid)
+        assert threads == 0
+
+    def test_idempotent(self, tmp_db):
+        sid, _, _, _ = self._make_threading_db(tmp_db)
+        auto_thread_conversations(tmp_db, sid)
+        convs_first = list_conversations(tmp_db, session_id=sid)
+        # Run again
+        auto_thread_conversations(tmp_db, sid)
+        convs_second = list_conversations(tmp_db, session_id=sid)
+        # Thread IDs will be different (new UUIDs) but count should be same
+        first_thread_count = len(set(c["thread_id"] for c in convs_first))
+        second_thread_count = len(set(c["thread_id"] for c in convs_second))
+        assert first_thread_count == second_thread_count
+
+
+class TestProviderStats:
+    """Tests for get_provider_stats."""
+
+    def _make_provider_stats_db(self, tmp_db):
+        sid = create_session(tmp_db, name="stats-test")
+        conv1 = get_or_create_conversation(
+            tmp_db, sid, "https://api.openai.com/v1/chat/completions", "gpt-4", "openai"
+        )
+        insert_message(
+            tmp_db, conv1, "response", content="reply", role="assistant",
+            tokens_in=100, tokens_out=50,
+        )
+        insert_message(
+            tmp_db, conv1, "response", content="reply2", role="assistant",
+            tokens_in=200, tokens_out=80,
+        )
+        conv2 = get_or_create_conversation(
+            tmp_db, sid, "https://api.anthropic.com/v1/messages", "claude-3-opus", "anthropic"
+        )
+        insert_message(
+            tmp_db, conv2, "response", content="hello", role="assistant",
+            tokens_in=50, tokens_out=30,
+        )
+        return sid
+
+    def test_provider_stats_all(self, tmp_db):
+        self._make_provider_stats_db(tmp_db)
+        stats = get_provider_stats(tmp_db)
+        assert len(stats) == 2
+        providers = {s["provider"] for s in stats}
+        assert "openai" in providers
+        assert "anthropic" in providers
+
+    def test_provider_stats_token_counts(self, tmp_db):
+        self._make_provider_stats_db(tmp_db)
+        stats = get_provider_stats(tmp_db)
+        by_provider = {s["provider"]: s for s in stats}
+        assert by_provider["openai"]["tokens_in"] == 300
+        assert by_provider["openai"]["tokens_out"] == 130
+        assert by_provider["anthropic"]["tokens_in"] == 50
+        assert by_provider["anthropic"]["tokens_out"] == 30
+
+    def test_provider_stats_message_count(self, tmp_db):
+        self._make_provider_stats_db(tmp_db)
+        stats = get_provider_stats(tmp_db)
+        by_provider = {s["provider"]: s for s in stats}
+        assert by_provider["openai"]["message_count"] == 2
+        assert by_provider["anthropic"]["message_count"] == 1
+
+    def test_provider_stats_per_session(self, tmp_db):
+        sid = self._make_provider_stats_db(tmp_db)
+        # Create another session with different data
+        sid2 = create_session(tmp_db, name="other")
+        conv = get_or_create_conversation(
+            tmp_db, sid2, "http://ollama:11434/api/chat", "llama", "ollama"
+        )
+        insert_message(
+            tmp_db, conv, "response", content="hi", role="assistant",
+            tokens_in=10, tokens_out=5,
+        )
+        # Filter by session
+        stats = get_provider_stats(tmp_db, session_id=sid)
+        providers = {s["provider"] for s in stats}
+        assert "ollama" not in providers
+        assert "openai" in providers
+
+    def test_provider_stats_empty(self, tmp_db):
+        stats = get_provider_stats(tmp_db)
+        assert stats == []
+
+    def test_provider_stats_null_tokens(self, tmp_db):
+        """Messages without token counts should contribute 0."""
+        sid = create_session(tmp_db, name="null-tokens")
+        conv = get_or_create_conversation(
+            tmp_db, sid, "https://api.openai.com/v1/chat/completions", "gpt-4", "openai"
+        )
+        insert_message(tmp_db, conv, "response", content="hi", role="assistant")
+        stats = get_provider_stats(tmp_db)
+        assert len(stats) == 1
+        assert stats[0]["tokens_in"] == 0
+        assert stats[0]["tokens_out"] == 0

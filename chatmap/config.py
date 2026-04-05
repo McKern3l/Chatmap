@@ -15,6 +15,7 @@ DEFAULTS: dict = {
         "max_db_size_mb": None,
     },
     "patterns": None,
+    "suppress": [],
 }
 
 
@@ -61,3 +62,41 @@ def load_config(path: str | Path | None = None) -> dict:
         return config
 
     return _deep_merge(config, data)
+
+
+def save_config(config: dict, path: str | Path | None = None) -> None:
+    """Write configuration back to a YAML file.
+
+    Args:
+        config: Configuration dict to persist.
+        path: Explicit config file path. If None, uses ~/.chatmap/config.yaml.
+    """
+    config_path = Path(path) if path else DEFAULT_CONFIG_PATH
+    config_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    try:
+        import yaml
+    except ImportError:
+        # Fallback: write simple YAML by hand for the suppress list
+        lines = []
+        for key, value in config.items():
+            if key == "suppress":
+                if value:
+                    lines.append("suppress:")
+                    for rule in value:
+                        for rk, rv in rule.items():
+                            lines.append(f'  - {rk}: "{rv}"')
+                else:
+                    lines.append("suppress: []")
+            elif isinstance(value, dict):
+                lines.append(f"{key}:")
+                for dk, dv in value.items():
+                    lines.append(f"  {dk}: {dv}")
+            elif value is None:
+                lines.append(f"{key}:")
+            else:
+                lines.append(f"{key}: {value}")
+        config_path.write_text("\n".join(lines) + "\n")
+        return
+
+    config_path.write_text(yaml.dump(config, default_flow_style=False))

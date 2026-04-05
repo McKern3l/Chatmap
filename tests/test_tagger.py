@@ -558,3 +558,56 @@ class TestCustomPatterns:
         # Lowercase should NOT match
         tags = tagger.scan("upper_only_abcdefghij")
         assert not any(t["pattern"] == "upper_key" for t in tags)
+
+
+class TestSuppressionRules:
+    """Tests for tag suppression via user rules."""
+
+    def test_suppress_by_value(self):
+        rules = [{"value": "192.168.1.50"}]
+        tagger = AutoTagger(suppression_rules=rules)
+        tags = tagger.scan("The server at 192.168.1.50 is running SSH")
+        assert not any(t["tag_value"] == "192.168.1.50" for t in tags)
+
+    def test_suppress_by_type(self):
+        rules = [{"type": "sensitive"}]
+        tagger = AutoTagger(suppression_rules=rules)
+        tags = tagger.scan("Contact admin@internal.corp.com for access. SSN: 123-45-6789")
+        assert not any(t["tag_type"] == "sensitive" for t in tags)
+
+    def test_suppress_by_pattern(self):
+        rules = [{"pattern": "internal_hostname"}]
+        tagger = AutoTagger(suppression_rules=rules)
+        tags = tagger.scan("Connected to db-master.internal via port 5432")
+        assert not any(t["pattern"] == "internal_hostname" for t in tags)
+
+    def test_suppress_does_not_affect_other_matches(self):
+        rules = [{"type": "sensitive"}]
+        tagger = AutoTagger(suppression_rules=rules)
+        tags = tagger.scan("admin@internal.corp.com and DB_PASSWORD=hunter2secret")
+        # Sensitive suppressed but credential should still match
+        assert not any(t["tag_type"] == "sensitive" for t in tags)
+        assert any(t["tag_type"] == "credential" for t in tags)
+
+    def test_no_suppression_rules(self):
+        tagger = AutoTagger(suppression_rules=None)
+        tags = tagger.scan("SSN: 123-45-6789")
+        assert any(t["pattern"] == "ssn" for t in tags)
+
+    def test_empty_suppression_rules(self):
+        tagger = AutoTagger(suppression_rules=[])
+        tags = tagger.scan("SSN: 123-45-6789")
+        assert any(t["pattern"] == "ssn" for t in tags)
+
+    def test_multiple_suppression_rules(self):
+        rules = [
+            {"value": "192.168.1.50"},
+            {"type": "sensitive"},
+            {"pattern": "internal_hostname"},
+        ]
+        tagger = AutoTagger(suppression_rules=rules)
+        text = "192.168.1.50 and admin@corp.com and db-master.internal"
+        tags = tagger.scan(text)
+        assert not any(t["tag_value"] == "192.168.1.50" for t in tags)
+        assert not any(t["tag_type"] == "sensitive" for t in tags)
+        assert not any(t["pattern"] == "internal_hostname" for t in tags)

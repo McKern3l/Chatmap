@@ -155,7 +155,12 @@ def _redact_tag_value(label: str, value: str) -> str:
 class AutoTagger:
     """Scans text content for security-relevant patterns."""
 
-    def __init__(self, custom_patterns_path: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        custom_patterns_path: str | Path | None = None,
+        suppression_rules: list[dict] | None = None,
+    ) -> None:
+        self._suppression_rules = suppression_rules or []
         merged: dict[str, list[PatternEntry]] = {
             k: list(v) for k, v in TAG_PATTERNS.items()
         }
@@ -241,13 +246,19 @@ class AutoTagger:
                     ):
                         continue
 
+                    redacted_value = _redact_tag_value(label, value)
+
+                    # Apply user suppression rules
+                    if self._is_suppressed(tag_type, redacted_value, label):
+                        continue
+
                     start = max(0, match.start() - 50)
                     end = min(len(text), match.end() + 50)
 
                     results.append(
                         {
                             "tag_type": tag_type,
-                            "tag_value": _redact_tag_value(label, value),
+                            "tag_value": redacted_value,
                             "pattern": label,
                             "context": text[start:end],
                             "confidence": 1.0,
@@ -258,3 +269,14 @@ class AutoTagger:
                     matched_spans.append((match.start(), match.end(), tag_type))
 
         return results
+
+    def _is_suppressed(self, tag_type: str, value: str, label: str) -> bool:
+        """Check if a match should be suppressed by user rules."""
+        for rule in self._suppression_rules:
+            if "value" in rule and rule["value"] == value:
+                return True
+            if "type" in rule and rule["type"] == tag_type:
+                return True
+            if "pattern" in rule and rule["pattern"] == label:
+                return True
+        return False

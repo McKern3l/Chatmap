@@ -2,6 +2,27 @@
 
 All notable changes to Chatmap will be documented in this file.
 
+## [0.7.0] - 2026-04-05
+
+Operate: conversation threading, tag suppression, provider stats, bulk export, proxy CA management.
+
+### Added
+
+- **Conversation threading** — `auto_thread_conversations()` groups conversations to same endpoint within time window (default 5 min) under a shared thread_id. `chatmap threads <session_id>` shows grouped threads with counts. `chatmap list` shows thread column.
+  - Design decisions (Forge): UUID-based thread_id in conversations table (nullable). Migration helper adds column to existing DBs. Window-based heuristic chosen over strict conversation chaining because LLM API calls are often fire-and-forget without explicit session IDs.
+
+- **Tag suppression rules** — config-based ignore list. Three rule kinds: `value` (exact match), `type` (entire category), `pattern` (label name). `chatmap suppress list|add|remove` commands. Rules persist in ~/.chatmap/config.yaml.
+  - Design decisions (Forge): suppression checked after regex match but before result append — zero wasted tagging work. save_config() writes YAML back to disk for rule persistence. Rules loaded from config at AutoTagger init time.
+
+- **Provider stats** — `get_provider_stats()` aggregates tokens_in/tokens_out by provider and model. `chatmap stats --session <id>` for per-session view. Provider Usage section added to stats output.
+
+- **Bulk session export** — `chatmap export --session <id>` exports all conversations in a session. Works with markdown, JSON, CSV formats. conversation_ids argument now optional when --session is used.
+
+- **Proxy CA management** — `chatmap setup-ca` detects platform (macOS/Linux/Windows), offers auto-install of mitmproxy CA cert, falls back to manual instructions. Proxy startup warns to stderr when CA cert is missing (non-blocking).
+  - Design decisions (Oniwa): non-blocking warning chosen over hard failure — operators may intentionally intercept HTTP-only traffic. setup_ca() is interactive (confirmation prompt) because installing system CA certs is a security-sensitive action that deserves user awareness.
+
+- 72 new tests (425 → 497). 18 commands total.
+
 ## [0.6.0] - 2026-04-05
 
 Reach: Claude Code import, cross-session tag correlation, timeline view.

@@ -80,6 +80,15 @@ class ChatmapAddon:
             max_db_size_mb: If set, log warning to stderr when DB exceeds this size (MB).
             custom_patterns_path: Optional path to YAML custom patterns file.
         """
+        from chatmap.ca import ca_exists
+
+        if not ca_exists():
+            print(
+                "\u26a0 mitmproxy CA not found. HTTPS interception may fail. "
+                "Run `chatmap setup-ca` to configure.",
+                file=sys.stderr,
+            )
+
         self.conn = get_db(db_path)
         init_db(self.conn)
         self.session_id = create_session(self.conn, name=session_name)

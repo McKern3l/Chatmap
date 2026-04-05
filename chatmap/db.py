@@ -3,6 +3,7 @@
 import json
 import os
 import sqlite3
+import uuid
 from pathlib import Path
 
 _SCHEMA = """
@@ -22,7 +23,8 @@ CREATE TABLE IF NOT EXISTS conversations (
     provider        TEXT DEFAULT 'unknown',
     started_at      TEXT NOT NULL DEFAULT (datetime('now')),
     message_count   INTEGER DEFAULT 0,
-    summary         TEXT
+    summary         TEXT,
+    thread_id       TEXT
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -107,10 +109,20 @@ def get_db(db_path: str | None = None) -> sqlite3.Connection:
     return conn
 
 
+def _ensure_thread_id_column(conn: sqlite3.Connection) -> None:
+    """Add thread_id column to conversations if it doesn't exist (migration)."""
+    cols = conn.execute("PRAGMA table_info(conversations)").fetchall()
+    col_names = {c["name"] for c in cols}
+    if "thread_id" not in col_names:
+        conn.execute("ALTER TABLE conversations ADD COLUMN thread_id TEXT")
+        conn.commit()
+
+
 def init_db(conn: sqlite3.Connection) -> None:
     """Initialize schema and FTS5 tables."""
     conn.executescript(_SCHEMA)
     conn.commit()
+    _ensure_thread_id_column(conn)
 
 
 def create_session(conn: sqlite3.Connection, name: str | None = None) -> int:
@@ -590,3 +602,75 @@ def get_stats(conn: sqlite3.Connection) -> dict:
     stats["conversations_by_provider"] = {r["provider"]: r["c"] for r in rows}
 
     return stats
+
+
+def auto_thread_conversations(
+    conn: sqlite3.Connection, session_id: int, window_minutes: int = 5
+) -> int:
+    """Group conversations to the same endpoint within a time window under one thread_id.
+
+    Returns the number of threads created.
+    """
+    _ensure_thread_id_column(conn)
+    rows = conn.execute(
+        """SELECT id, endpoint, started_at FROM conversations
+           WHERE session_id = ?
+           ORDER BY endpoint, started_at""",
+        (session_id,),
+    ).fetchall()
+
+    threads_created = 0
+    prev_endpoint = None
+    prev_time = None
+    current_thread = None
+
+    from datetime import datetime, timedelta
+
+    for row in rows:
+        endpoint = row["endpoint"]
+        started = datetime.fromisoformat(row["started_at"])
+
+        if (
+            endpoint != prev_endpoint
+            or prev_time is None
+            or (started - prev_time) > timedelta(minutes=window_minutes)
+        ):
+            current_thread = str(uuid.uuid4())
+            threads_created += 1
+
+        conn.execute(
+            "UPDATE conversations SET thread_id = ? WHERE id = ?",
+            (current_thread, row["id"]),
+        )
+        prev_endpoint = endpoint
+        prev_time = started
+
+    conn.commit()
+    return threads_created
+
+
+def get_provider_stats(
+    conn: sqlite3.Connection, session_id: int | None = None
+) -> list[dict]:
+    """Aggregate tokens_in/tokens_out by provider and model.
+
+    Returns list of dicts with: provider, model, tokens_in, tokens_out, message_count.
+    """
+    sql = """
+        SELECT c.provider, c.model,
+               COALESCE(SUM(m.tokens_in), 0) AS tokens_in,
+               COALESCE(SUM(m.tokens_out), 0) AS tokens_out,
+               COUNT(m.id) AS message_count
+        FROM messages m
+        JOIN conversations c ON c.id = m.conversation_id
+        WHERE 1=1
+    """
+    params: list = []
+
+    if session_id is not None:
+        sql += " AND c.session_id = ?"
+        params.append(session_id)
+
+    sql += " GROUP BY c.provider, c.model ORDER BY tokens_in DESC"
+    rows = conn.execute(sql, params).fetchall()
+    return [dict(r) for r in rows]

@@ -16,6 +16,7 @@ from chatmap.exporter import (
     export_csv,
     export_json,
     export_multiple,
+    export_session,
 )
 
 
@@ -262,3 +263,58 @@ class TestExportCSV:
         reader = csv.reader(io.StringIO(result))
         rows = list(reader)
         assert len(rows) == 1  # header only
+
+
+class TestExportSession:
+    """Tests for export_session (bulk session export)."""
+
+    def test_export_session_markdown(self, populated_db):
+        result = export_session(populated_db, 1, fmt="markdown")
+        # Should contain all 3 conversations in session 1
+        assert "## Conversation #1" in result
+        assert "## Conversation #2" in result
+        assert "## Conversation #3" in result
+
+    def test_export_session_json(self, populated_db):
+        result = export_session(populated_db, 1, fmt="json")
+        data = json.loads(result)
+        assert "conversations" in data
+        assert len(data["conversations"]) == 3
+
+    def test_export_session_csv(self, populated_db):
+        result = export_session(populated_db, 1, fmt="csv")
+        reader = csv.reader(io.StringIO(result))
+        rows = list(reader)
+        header = rows[0]
+        assert "conversation_id" in header
+        data_rows = rows[1:]
+        assert len(data_rows) >= 6  # At least 6 messages across 3 conversations
+
+    def test_export_session_with_tag_filter(self, populated_db):
+        result = export_session(populated_db, 1, tag_filter="credential", fmt="json")
+        data = json.loads(result)
+        # Only conversation 2 has credential tags with messages
+        convs_with_msgs = [c for c in data["conversations"] if c["messages"]]
+        assert len(convs_with_msgs) >= 1
+
+    def test_export_empty_session(self, tmp_db):
+        sid = create_session(tmp_db, name="empty-export")
+        result = export_session(tmp_db, sid, fmt="markdown")
+        assert result == ""
+
+    def test_export_empty_session_json(self, tmp_db):
+        sid = create_session(tmp_db, name="empty-export")
+        result = export_session(tmp_db, sid, fmt="json")
+        data = json.loads(result)
+        assert data["conversations"] == []
+
+    def test_export_empty_session_csv(self, tmp_db):
+        sid = create_session(tmp_db, name="empty-export")
+        result = export_session(tmp_db, sid, fmt="csv")
+        reader = csv.reader(io.StringIO(result))
+        rows = list(reader)
+        assert len(rows) == 1  # header only
+
+    def test_export_nonexistent_session(self, tmp_db):
+        result = export_session(tmp_db, 9999, fmt="markdown")
+        assert result == ""

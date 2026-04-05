@@ -93,7 +93,7 @@ class TestCLIBasics:
         result = runner.invoke(cli, ["--version"])
         assert result.exit_code == 0
         assert "chatmap" in result.output
-        assert "0.6.0" in result.output
+        assert "0.7.0" in result.output
 
     def test_help_shows_all_commands(self, runner):
         result = runner.invoke(cli, ["--help"])
@@ -834,3 +834,206 @@ class TestTimelineCommand:
     def test_timeline_in_help(self, runner):
         result = runner.invoke(cli, ["--help"])
         assert "timeline" in result.output
+
+
+# ---------------------------------------------------------------------------
+# threads command
+# ---------------------------------------------------------------------------
+
+
+class TestThreadsCommand:
+    def test_threads_basic(self, runner, db_path):
+        result = runner.invoke(cli, ["--db", db_path, "threads", "1"])
+        assert result.exit_code == 0
+        assert "Threads" in result.output
+
+    def test_threads_shows_counts(self, runner, db_path):
+        result = runner.invoke(cli, ["--db", db_path, "threads", "1"])
+        assert result.exit_code == 0
+        # Should show message/tag counts
+        assert "Msgs" in result.output or "Convs" in result.output
+
+    def test_threads_empty_session(self, runner, tmp_path):
+        from chatmap.db import create_session, init_db
+
+        path = str(tmp_path / "empty_threads.db")
+        conn = sqlite3.connect(path)
+        conn.row_factory = sqlite3.Row
+        init_db(conn)
+        create_session(conn, name="empty")
+        conn.commit()
+        conn.close()
+
+        result = runner.invoke(cli, ["--db", path, "threads", "1"])
+        assert result.exit_code == 0
+        assert "No conversations" in result.output
+
+    def test_threads_with_window(self, runner, db_path):
+        result = runner.invoke(cli, ["--db", db_path, "threads", "1", "--window", "60"])
+        assert result.exit_code == 0
+
+    def test_threads_in_help(self, runner):
+        result = runner.invoke(cli, ["--help"])
+        assert "threads" in result.output
+
+
+# ---------------------------------------------------------------------------
+# list command shows thread_id
+# ---------------------------------------------------------------------------
+
+
+class TestListShowsThread:
+    def test_list_shows_thread_column(self, runner, db_path):
+        # First thread the conversations
+        result = runner.invoke(cli, ["--db", db_path, "threads", "1"])
+        assert result.exit_code == 0
+        # Now list should show Thread column
+        result = runner.invoke(cli, ["--db", db_path, "list"])
+        assert result.exit_code == 0
+        assert "Thread" in result.output
+
+
+# ---------------------------------------------------------------------------
+# stats --session flag
+# ---------------------------------------------------------------------------
+
+
+class TestStatsSession:
+    @pytest.fixture
+    def stats_db_path(self, tmp_path):
+        from chatmap.db import (
+            create_session,
+            get_or_create_conversation,
+            init_db,
+            insert_message,
+        )
+
+        path = str(tmp_path / "stats_test.db")
+        conn = sqlite3.connect(path)
+        conn.row_factory = sqlite3.Row
+        init_db(conn)
+
+        sid = create_session(conn, name="stats-session")
+        conv = get_or_create_conversation(
+            conn, sid, "https://api.openai.com/v1/chat/completions", "gpt-4", "openai"
+        )
+        insert_message(
+            conn, conv, "response", content="reply", role="assistant",
+            tokens_in=100, tokens_out=50,
+        )
+
+        conn.commit()
+        conn.close()
+        return path
+
+    def test_stats_shows_provider_usage(self, runner, stats_db_path):
+        result = runner.invoke(cli, ["--db", stats_db_path, "stats"])
+        assert result.exit_code == 0
+        assert "Provider Usage" in result.output
+        assert "Tokens In" in result.output
+
+    def test_stats_with_session_flag(self, runner, stats_db_path):
+        result = runner.invoke(cli, ["--db", stats_db_path, "stats", "--session", "1"])
+        assert result.exit_code == 0
+        assert "Provider Usage (Session 1)" in result.output
+
+    def test_stats_session_flag_in_help(self, runner):
+        result = runner.invoke(cli, ["stats", "--help"])
+        assert "--session" in result.output
+
+
+# ---------------------------------------------------------------------------
+# suppress command
+# ---------------------------------------------------------------------------
+
+
+class TestSuppressCommand:
+    def test_suppress_in_help(self, runner):
+        result = runner.invoke(cli, ["--help"])
+        assert "suppress" in result.output
+
+    def test_suppress_list_empty(self, runner, tmp_path):
+        config_file = tmp_path / "config.yaml"
+        config_file.write_text("suppress: []\n")
+        result = runner.invoke(cli, ["--config", str(config_file), "suppress", "list"])
+        assert result.exit_code == 0
+        assert "No suppression rules" in result.output
+
+    def test_suppress_list_with_rules(self, runner, tmp_path):
+        config_file = tmp_path / "config.yaml"
+        config_file.write_text(
+            "suppress:\n"
+            '  - value: "192.168.1.10"\n'
+            '  - type: "sensitive"\n'
+        )
+        result = runner.invoke(cli, ["--config", str(config_file), "suppress", "list"])
+        assert result.exit_code == 0
+        assert "192.168.1.10" in result.output
+        assert "sensitive" in result.output
+
+    def test_suppress_default_subcommand(self, runner, tmp_path):
+        config_file = tmp_path / "config.yaml"
+        config_file.write_text("suppress: []\n")
+        result = runner.invoke(cli, ["--config", str(config_file), "suppress"])
+        assert result.exit_code == 0
+
+    def test_suppress_add(self, runner, tmp_path):
+        config_file = tmp_path / "config.yaml"
+        config_file.write_text("suppress: []\n")
+        result = runner.invoke(cli, ["--config", str(config_file), "suppress", "add", "value", "192.168.1.10"])
+        assert result.exit_code == 0
+        assert "Added" in result.output
+
+    def test_suppress_remove(self, runner, tmp_path):
+        config_file = tmp_path / "config.yaml"
+        config_file.write_text('suppress:\n  - value: "192.168.1.10"\n')
+        result = runner.invoke(cli, ["--config", str(config_file), "suppress", "remove", "value", "192.168.1.10"])
+        assert result.exit_code == 0
+        assert "Removed" in result.output
+
+    def test_suppress_remove_not_found(self, runner, tmp_path):
+        config_file = tmp_path / "config.yaml"
+        config_file.write_text("suppress: []\n")
+        result = runner.invoke(cli, ["--config", str(config_file), "suppress", "remove", "value", "nonexistent"])
+        assert result.exit_code == 0
+        assert "not found" in result.output
+
+
+# ---------------------------------------------------------------------------
+# export --session flag
+# ---------------------------------------------------------------------------
+
+
+class TestExportSession:
+    def test_export_session_markdown(self, runner, db_path):
+        result = runner.invoke(cli, ["--db", db_path, "export", "--session", "1"])
+        assert result.exit_code == 0
+        assert "## Conversation #1" in result.output
+
+    def test_export_session_json(self, runner, db_path):
+        result = runner.invoke(cli, ["--db", db_path, "export", "--session", "1", "-f", "json"])
+        assert result.exit_code == 0
+        assert "conversations" in result.output
+
+    def test_export_session_csv(self, runner, db_path):
+        result = runner.invoke(cli, ["--db", db_path, "export", "--session", "1", "-f", "csv"])
+        assert result.exit_code == 0
+        assert "conversation_id" in result.output
+
+    def test_export_no_args_no_session(self, runner, db_path):
+        result = runner.invoke(cli, ["--db", db_path, "export"])
+        assert result.exit_code == 0
+        assert "Provide conversation IDs" in result.output
+
+    def test_export_session_to_file(self, runner, db_path, tmp_path):
+        out_file = str(tmp_path / "session_export.md")
+        result = runner.invoke(cli, ["--db", db_path, "export", "--session", "1", "-o", out_file])
+        assert result.exit_code == 0
+        assert "Exported" in result.output
+        with open(out_file) as f:
+            content = f.read()
+        assert "Conversation" in content
+
+    def test_export_session_flag_in_help(self, runner):
+        result = runner.invoke(cli, ["export", "--help"])
+        assert "--session" in result.output
