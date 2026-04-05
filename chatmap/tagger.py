@@ -139,7 +139,12 @@ _CRED_URL_RE = re.compile(r"(://[^:]+:)[^@]+(@)")
 
 
 def _redact_tag_value(label: str, value: str) -> str:
-    """Redact secrets from tag values that embed credentials."""
+    """Redact secrets from tag values that embed credentials.
+
+    Preserves the scheme, user, host, and port so operators know *where*
+    credentials were found without persisting the secret itself.
+    Example: redis://default:[REDACTED]@cache.prod.internal:6379/0
+    """
     if label in ("url_credentials", "connection_string"):
         return _CRED_URL_RE.sub(r"\1[REDACTED]\2", value)
     return value

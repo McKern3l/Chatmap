@@ -115,6 +115,8 @@ chatmap/
 - All database operations go through `db.py` — no raw SQL in other modules
 - Pydantic v2 models for all data structures
 
+**Credential hygiene:** Chatmap detects credentials but doesn't hoard them. Authorization headers are redacted before storage. Passwords in connection strings and URL credentials are replaced with `[REDACTED]` in tag records — the tag preserves *where* the secret was found (scheme, user, host, port) without persisting the secret itself. The database directory is created with `0700` and the file with `0600` permissions.
+
 ## Database Schema
 
 ```
