@@ -112,3 +112,40 @@ class TestExportMultiple:
         result = export_multiple(populated_db, [3])
         assert "## Conversation #3" in result
         assert "10.0.0.1" in result
+
+
+class TestCodeFence:
+    """Exported markdown uses 4-backtick fences to prevent breakout."""
+
+    def test_uses_four_backtick_fence(self, populated_db):
+        result = export_conversation(populated_db, 1)
+        assert "````" in result
+        # Should NOT use bare triple-backtick fences (only 4-backtick)
+        for line in result.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("`") and stripped.endswith("`") and set(stripped) == {"`"}:
+                assert len(stripped) >= 4
+
+    def test_content_with_triple_backticks_does_not_break_fence(self, tmp_db):
+        """Message content containing ``` should be safely wrapped in ```` fences."""
+        session_id = create_session(tmp_db, name="fence-test")
+        conv_id = get_or_create_conversation(
+            tmp_db, session_id, "https://example.com/api", "test", "test"
+        )
+        insert_message(
+            tmp_db,
+            conv_id,
+            "response",
+            content="Here is code:\n```python\nprint('hello')\n```",
+            role="assistant",
+        )
+        result = export_conversation(tmp_db, conv_id)
+        # The 4-backtick fences should appear before and after the content
+        lines = result.splitlines()
+        fence_lines = [i for i, l in enumerate(lines) if l.strip() == "````"]
+        assert len(fence_lines) >= 2
+        # The triple backticks in content should be between the 4-backtick fences
+        first_fence = fence_lines[0]
+        last_fence = fence_lines[-1]
+        inner = "\n".join(lines[first_fence + 1 : last_fence])
+        assert "```python" in inner

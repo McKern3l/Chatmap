@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from click.testing import CliRunner
 
-from chatmap.cli import cli
+from chatmap.cli import _plural, cli
 
 
 @pytest.fixture
@@ -346,6 +346,25 @@ class TestProxy:
 # ---------------------------------------------------------------------------
 # env var support
 # ---------------------------------------------------------------------------
+
+
+class TestPlural:
+    def test_zero_is_plural(self):
+        assert _plural(0, "message") == "messages"
+
+    def test_one_is_singular(self):
+        assert _plural(1, "message") == "message"
+
+    def test_many_is_plural(self):
+        assert _plural(5, "message") == "messages"
+
+
+class TestExportTagType:
+    def test_export_with_tag_type_flag(self, runner, db_path):
+        """Export with --tag-type should not crash."""
+        result = runner.invoke(cli, ["--db", db_path, "export", "1", "-t", "credential"])
+        # Should not be a usage error (exit code 2)
+        assert result.exit_code != 2
 
 
 class TestEnvVar:

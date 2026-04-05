@@ -1,6 +1,6 @@
 """Tests for auto-tag regex engine."""
 
-from chatmap.tagger import AutoTagger
+from chatmap.tagger import AutoTagger, _redact_tag_value
 
 
 class TestCredentialTags:
@@ -343,3 +343,117 @@ class TestEmptyInput:
         tags = tagger.scan("I can help you understand how Python works. Let me explain classes and objects.")
         # Should have zero or near-zero tags
         assert len(tags) <= 1
+
+
+class TestRedactTagValue:
+    def test_connection_string_password_redacted(self):
+        value = "redis://user:secret@host:6379"
+        result = _redact_tag_value("connection_string", value)
+        assert result == "redis://user:[REDACTED]@host:6379"
+
+    def test_url_credentials_password_redacted(self):
+        value = "https://admin:pass@host/path"
+        result = _redact_tag_value("url_credentials", value)
+        assert result == "https://admin:[REDACTED]@host/path"
+
+    def test_non_credential_label_unchanged(self):
+        value = "some_plaintext_value"
+        result = _redact_tag_value("ipv4", value)
+        assert result == value
+
+    def test_connection_string_without_password_unchanged(self):
+        value = "redis://host:6379/0"
+        result = _redact_tag_value("connection_string", value)
+        assert result == value
+
+
+class TestOverlapSuppression:
+    def setup_method(self):
+        self.tagger = AutoTagger()
+
+    def test_email_inside_connection_string_suppressed(self):
+        text = "redis://default:x@cache.prod.internal:6379"
+        tags = self.tagger.scan(text)
+        email_tags = [t for t in tags if t["pattern"] == "email"]
+        assert not email_tags
+
+    def test_email_inside_url_credentials_suppressed(self):
+        text = "https://admin:secret@mail.internal.com/inbox"
+        tags = self.tagger.scan(text)
+        email_tags = [t for t in tags if t["pattern"] == "email"]
+        assert not email_tags
+
+    def test_standalone_email_still_matches(self):
+        text = "Contact admin@internal.corp.com for access"
+        tags = self.tagger.scan(text)
+        assert any(t["pattern"] == "email" for t in tags)
+
+    def test_same_tag_type_no_self_suppression(self):
+        text = "Visit https://app.internal.com/login and https://api.internal.com/v2"
+        tags = self.tagger.scan(text)
+        url_tags = [t for t in tags if t["pattern"] == "url"]
+        assert len(url_tags) >= 2
+
+    def test_internal_hostname_inside_connection_string_suppressed(self):
+        text = "redis://default:x@cache.prod.internal:6379"
+        tags = self.tagger.scan(text)
+        hostname_tags = [t for t in tags if t["pattern"] == "internal_hostname"]
+        assert not hostname_tags
+
+    def test_ipv4_inside_url_not_suppressed_same_priority(self):
+        text = "http://192.168.1.50:8080/api/data"
+        tags = self.tagger.scan(text)
+        ipv4_tags = [t for t in tags if t["pattern"] == "ipv4"]
+        assert len(ipv4_tags) >= 1
+
+
+class TestFalsePositiveRegression:
+    """Prose that resembles SQL or phone numbers must not produce false positive tags."""
+
+    def setup_method(self):
+        self.tagger = AutoTagger()
+
+    # --- sql_object false positives ---
+
+    def test_from_two_languages_no_sql(self):
+        tags = self.tagger.scan("from two different languages")
+        sql_tags = [t for t in tags if t["pattern"] == "sql_object"]
+        assert not sql_tags
+
+    def test_database_errors_no_sql(self):
+        tags = self.tagger.scan("database errors are common")
+        sql_tags = [t for t in tags if t["pattern"] == "sql_object"]
+        assert not sql_tags
+
+    def test_concatenated_into_sql_no_sql(self):
+        tags = self.tagger.scan("concatenated into SQL")
+        sql_tags = [t for t in tags if t["pattern"] == "sql_object"]
+        assert not sql_tags
+
+    def test_real_select_has_sql_object(self):
+        tags = self.tagger.scan("SELECT * FROM users WHERE admin=1")
+        assert any(t["pattern"] == "sql_object" for t in tags)
+
+    def test_real_insert_has_sql_object(self):
+        tags = self.tagger.scan("INSERT INTO `orders` VALUES (1)")
+        assert any(t["pattern"] == "sql_object" for t in tags)
+
+    # --- phone false positives ---
+
+    def test_unix_timestamp_no_phone(self):
+        tags = self.tagger.scan("1516239022")
+        phone_tags = [t for t in tags if t["pattern"] == "phone"]
+        assert not phone_tags
+
+    def test_bare_ten_digits_no_phone(self):
+        tags = self.tagger.scan("1234567890")
+        phone_tags = [t for t in tags if t["pattern"] == "phone"]
+        assert not phone_tags
+
+    def test_dashed_phone_matches(self):
+        tags = self.tagger.scan("515-555-0199")
+        assert any(t["pattern"] == "phone" for t in tags)
+
+    def test_parenthesized_phone_matches(self):
+        tags = self.tagger.scan("(515) 555-0199")
+        assert any(t["pattern"] == "phone" for t in tags)

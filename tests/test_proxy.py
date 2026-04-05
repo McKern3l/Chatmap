@@ -12,7 +12,7 @@ from chatmap.db import (
     init_db,
     list_conversations,
 )
-from chatmap.proxy import ChatmapAddon, _is_llm_traffic
+from chatmap.proxy import ChatmapAddon, _is_llm_traffic, _redact_headers
 from tests.conftest import (
     ANTHROPIC_REQUEST,
     ANTHROPIC_RESPONSE,
@@ -341,3 +341,48 @@ class TestChatmapAddonConversationReuse:
         assert len(convs) == 1
         assert convs[0]["message_count"] == 4  # 2 requests + 2 responses
         addon.conn.close()
+
+
+class TestRedactHeaders:
+    def test_authorization_redacted(self):
+        headers = {"Authorization": "Bearer sk-abc123"}
+        result = _redact_headers(headers)
+        assert result["Authorization"] == "[REDACTED]"
+
+    def test_x_api_key_redacted(self):
+        headers = {"x-api-key": "anthropic-key-value"}
+        result = _redact_headers(headers)
+        assert result["x-api-key"] == "[REDACTED]"
+
+    def test_api_key_redacted(self):
+        headers = {"api-key": "azure-openai-key"}
+        result = _redact_headers(headers)
+        assert result["api-key"] == "[REDACTED]"
+
+    def test_case_insensitivity(self):
+        headers = {"AUTHORIZATION": "Bearer token", "X-API-KEY": "secret"}
+        result = _redact_headers(headers)
+        assert result["AUTHORIZATION"] == "[REDACTED]"
+        assert result["X-API-KEY"] == "[REDACTED]"
+
+    def test_non_sensitive_headers_unchanged(self):
+        headers = {"Content-Type": "application/json", "Accept": "text/html"}
+        result = _redact_headers(headers)
+        assert result["Content-Type"] == "application/json"
+        assert result["Accept"] == "text/html"
+
+    def test_empty_dict(self):
+        assert _redact_headers({}) == {}
+
+    def test_mixed_sensitive_and_non_sensitive(self):
+        headers = {
+            "Authorization": "Bearer tok",
+            "Content-Type": "application/json",
+            "x-api-key": "secret",
+            "Accept": "*/*",
+        }
+        result = _redact_headers(headers)
+        assert result["Authorization"] == "[REDACTED]"
+        assert result["x-api-key"] == "[REDACTED]"
+        assert result["Content-Type"] == "application/json"
+        assert result["Accept"] == "*/*"

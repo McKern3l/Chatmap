@@ -216,3 +216,39 @@ class TestStats:
         stats = get_stats(tmp_db)
         assert stats["sessions"] == 0
         assert stats["conversations"] == 0
+
+
+class TestFTS5ErrorHandling:
+    """FTS5 special characters and malformed queries must not crash."""
+
+    def _make_db_with_message(self, tmp_db):
+        """Insert a message so FTS has something indexed."""
+        sid = create_session(tmp_db, name="fts-test")
+        cid = get_or_create_conversation(
+            tmp_db, sid, "https://example.com/api", "test-model", "test"
+        )
+        insert_message(
+            tmp_db, cid, "response", content="The server returned a normal response", role="assistant"
+        )
+        return tmp_db
+
+    def test_fts5_special_not_keyword(self, tmp_db):
+        """Searching for FTS5 keyword 'NOT' should return empty, not raise."""
+        conn = self._make_db_with_message(tmp_db)
+        results = search_messages(conn, "NOT")
+        assert results == []
+
+    def test_fts5_unbalanced_quotes(self, tmp_db):
+        """Unbalanced quotes should return empty, not raise."""
+        conn = self._make_db_with_message(tmp_db)
+        results = search_messages(conn, '"unclosed')
+        assert results == []
+
+    def test_normal_search_works_after_failed_query(self, tmp_db):
+        """A normal search should still work after a query that triggers the except path."""
+        conn = self._make_db_with_message(tmp_db)
+        # Trigger the error path
+        search_messages(conn, "NOT")
+        # Normal search should still return results
+        results = search_messages(conn, "server")
+        assert len(results) > 0
