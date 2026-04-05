@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chatmap"
-version = "0.3.0"
+version = "0.4.0"
 description = "AI red team conversation mapper. Capture, index, and search LLM interactions during security assessments."
 readme = "README.md"
 license = "MIT"
@@ -28,6 +28,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+custom = ["pyyaml>=6.0"]
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",

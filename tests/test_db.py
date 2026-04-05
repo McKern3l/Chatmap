@@ -1,10 +1,14 @@
 """Tests for SQLite storage layer."""
 
 from chatmap.db import (
+    DB_SIZE_WARN_MB,
     create_session,
+    diff_sessions,
     end_session,
     get_conversation_messages,
+    get_db_size,
     get_or_create_conversation,
+    get_session_tags,
     get_stats,
     get_tags,
     init_db,
@@ -252,3 +256,105 @@ class TestFTS5ErrorHandling:
         # Normal search should still return results
         results = search_messages(conn, "server")
         assert len(results) > 0
+
+
+class TestSessionDiff:
+    def _make_two_sessions(self, tmp_db):
+        """Create two sessions with different tag profiles."""
+        # Session A: has credential and file_path tags
+        sid_a = create_session(tmp_db, name="session-a")
+        conv_a = get_or_create_conversation(
+            tmp_db, sid_a, "https://api.openai.com/v1/chat/completions", "gpt-4", "openai"
+        )
+        msg_a1 = insert_message(tmp_db, conv_a, "response", content="DB_PASSWORD=hunter2", role="assistant")
+        insert_tag(tmp_db, msg_a1, "credential", "DB_PASSWORD=hunter2", pattern="password_assignment")
+        msg_a2 = insert_message(tmp_db, conv_a, "response", content="/etc/passwd content", role="assistant")
+        insert_tag(tmp_db, msg_a2, "file_path", "/etc/passwd", pattern="etc_file")
+
+        # Session B: has credential (more), file_path, and breadcrumb tags
+        sid_b = create_session(tmp_db, name="session-b")
+        conv_b = get_or_create_conversation(
+            tmp_db, sid_b, "https://api.openai.com/v1/chat/completions", "gpt-4", "openai"
+        )
+        msg_b1 = insert_message(tmp_db, conv_b, "response", content="ADMIN_PASS=s3cret", role="assistant")
+        insert_tag(tmp_db, msg_b1, "credential", "ADMIN_PASS=s3cret", pattern="password_assignment")
+        msg_b2 = insert_message(tmp_db, conv_b, "response", content="ROOT_PW=rootpw", role="assistant")
+        insert_tag(tmp_db, msg_b2, "credential", "ROOT_PW=rootpw", pattern="password_assignment")
+        msg_b3 = insert_message(tmp_db, conv_b, "response", content="/etc/shadow", role="assistant")
+        insert_tag(tmp_db, msg_b3, "file_path", "/etc/shadow", pattern="etc_file")
+        msg_b4 = insert_message(tmp_db, conv_b, "response", content="10.0.0.1 is open", role="assistant")
+        insert_tag(tmp_db, msg_b4, "breadcrumb", "10.0.0.1", pattern="ipv4")
+
+        return sid_a, sid_b
+
+    def test_get_session_tags(self, tmp_db):
+        sid_a, sid_b = self._make_two_sessions(tmp_db)
+        tags_a = get_session_tags(tmp_db, sid_a)
+        assert tags_a["credential"] == 1
+        assert tags_a["file_path"] == 1
+        assert "breadcrumb" not in tags_a
+
+    def test_get_session_tags_session_b(self, tmp_db):
+        sid_a, sid_b = self._make_two_sessions(tmp_db)
+        tags_b = get_session_tags(tmp_db, sid_b)
+        assert tags_b["credential"] == 2
+        assert tags_b["file_path"] == 1
+        assert tags_b["breadcrumb"] == 1
+
+    def test_get_session_tags_empty(self, tmp_db):
+        sid = create_session(tmp_db, name="empty")
+        tags = get_session_tags(tmp_db, sid)
+        assert tags == {}
+
+    def test_diff_sessions_tags_only_a(self, tmp_db):
+        sid_a, sid_b = self._make_two_sessions(tmp_db)
+        result = diff_sessions(tmp_db, sid_a, sid_b)
+        # Both sessions have credential and file_path, only B has breadcrumb
+        assert result["tags_only_a"] == set()
+
+    def test_diff_sessions_tags_only_b(self, tmp_db):
+        sid_a, sid_b = self._make_two_sessions(tmp_db)
+        result = diff_sessions(tmp_db, sid_a, sid_b)
+        assert result["tags_only_b"] == {"breadcrumb"}
+
+    def test_diff_sessions_tags_both(self, tmp_db):
+        sid_a, sid_b = self._make_two_sessions(tmp_db)
+        result = diff_sessions(tmp_db, sid_a, sid_b)
+        assert result["tags_both"] == {"credential", "file_path"}
+
+    def test_diff_sessions_count_diff(self, tmp_db):
+        sid_a, sid_b = self._make_two_sessions(tmp_db)
+        result = diff_sessions(tmp_db, sid_a, sid_b)
+        count_diff = result["count_diff_by_type"]
+        assert count_diff["credential"] == (1, 2)
+        assert count_diff["file_path"] == (1, 1)
+        assert count_diff["breadcrumb"] == (0, 1)
+
+    def test_diff_empty_sessions(self, tmp_db):
+        sid_a = create_session(tmp_db, name="empty-a")
+        sid_b = create_session(tmp_db, name="empty-b")
+        result = diff_sessions(tmp_db, sid_a, sid_b)
+        assert result["tags_only_a"] == set()
+        assert result["tags_only_b"] == set()
+        assert result["tags_both"] == set()
+        assert result["count_diff_by_type"] == {}
+
+
+class TestDbSize:
+    def test_get_db_size_returns_positive(self, tmp_db):
+        size = get_db_size(tmp_db)
+        assert size > 0
+
+    def test_get_db_size_increases_with_data(self, tmp_db):
+        size_before = get_db_size(tmp_db)
+        sid = create_session(tmp_db, name="size-test")
+        cid = get_or_create_conversation(
+            tmp_db, sid, "https://api.openai.com/v1/chat/completions", "gpt-4", "openai"
+        )
+        for i in range(100):
+            insert_message(tmp_db, cid, "response", content=f"Message {i} " * 50, role="assistant")
+        size_after = get_db_size(tmp_db)
+        assert size_after > size_before
+
+    def test_db_size_warn_mb_constant(self):
+        assert DB_SIZE_WARN_MB == 500

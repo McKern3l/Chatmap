@@ -8,8 +8,11 @@ from rich.text import Text
 
 from chatmap import __version__
 from chatmap.db import (
+    DB_SIZE_WARN_MB,
+    diff_sessions,
     get_conversation_messages,
     get_db,
+    get_db_size,
     get_stats,
     get_tags,
     init_db,
@@ -43,11 +46,26 @@ class ChatmapGroup(click.Group):
     envvar="CHATMAP_DB",
     help="Path to SQLite database.",
 )
+@click.option(
+    "--patterns",
+    "-p",
+    default=None,
+    envvar="CHATMAP_PATTERNS",
+    type=click.Path(),
+    help="Path to custom YAML patterns file.",
+)
 @click.pass_context
-def cli(ctx: click.Context, db: str | None) -> None:
+def cli(ctx: click.Context, db: str | None, patterns: str | None) -> None:
     """chatmap -- AI red team conversation mapper."""
+    import os
+
     ctx.ensure_object(dict)
     ctx.obj["db_path"] = db
+    if patterns is None:
+        default_patterns = os.path.expanduser("~/.chatmap/patterns.yaml")
+        if os.path.isfile(default_patterns):
+            patterns = default_patterns
+    ctx.obj["patterns_path"] = patterns
     if ctx.invoked_subcommand is None:
         click.echo(ctx.get_help())
 
@@ -66,12 +84,13 @@ def _get_conn(ctx: click.Context):
 @click.option("--host", default="127.0.0.1", help="Host to bind the proxy.")
 @click.option("--port", "-p", default=8888, type=int, help="Port to bind the proxy.")
 @click.option("--session", "-s", default=None, help="Session name.")
+@click.option("--max-db-size", default=None, type=int, help="Warn when DB exceeds this size in MB.")
 @click.pass_context
-def proxy(ctx: click.Context, host: str, port: int, session: str | None) -> None:
+def proxy(ctx: click.Context, host: str, port: int, session: str | None, max_db_size: int | None) -> None:
     """Start the LLM intercepting proxy."""
     from chatmap.proxy import start_proxy  # lazy import
 
-    start_proxy(host, port, ctx.obj["db_path"], session)
+    start_proxy(host, port, ctx.obj["db_path"], session, max_db_size_mb=max_db_size, custom_patterns_path=ctx.obj["patterns_path"])
 
 
 # ---------------------------------------------------------------------------
@@ -94,7 +113,7 @@ def import_cmd(ctx: click.Context, path: str, fmt: str, session: str | None) -> 
 
     conn = _get_conn(ctx)
     try:
-        result = import_file(conn, path, fmt=fmt, session_name=session)
+        result = import_file(conn, path, fmt=fmt, session_name=session, custom_patterns_path=ctx.obj["patterns_path"])
         msg_count = result.get("messages", 0)
         conv_count = result.get("conversations", 0)
         tag_count = result.get("tags", 0)
@@ -326,21 +345,35 @@ def tags(ctx: click.Context, tag_type: str | None, conversation: int | None) -> 
 @click.argument("conversation_ids", nargs=-1, type=int, required=True)
 @click.option("--output", "-o", default=None, type=click.Path(), help="Output file path.")
 @click.option("--tag-type", "-t", default=None, help="Filter by tag type.")
+@click.option(
+    "--format",
+    "-f",
+    "fmt",
+    type=click.Choice(["markdown", "json", "csv"]),
+    default="markdown",
+    help="Export format (default: markdown).",
+)
 @click.pass_context
 def export(
     ctx: click.Context,
     conversation_ids: tuple[int, ...],
     output: str | None,
     tag_type: str | None,
+    fmt: str,
 ) -> None:
     """Export evidence blocks for given conversations."""
-    from chatmap.exporter import export_multiple  # lazy import
+    from chatmap.exporter import export_csv, export_json, export_multiple  # lazy import
 
     conn = _get_conn(ctx)
     try:
-        result = export_multiple(
-            conn, list(conversation_ids), tag_filter=tag_type
-        )
+        if fmt == "json":
+            result = export_json(conn, list(conversation_ids), tag_filter=tag_type)
+        elif fmt == "csv":
+            result = export_csv(conn, list(conversation_ids), tag_filter=tag_type)
+        else:
+            result = export_multiple(
+                conn, list(conversation_ids), tag_filter=tag_type
+            )
 
         if output:
             with open(output, "w") as f:
@@ -364,6 +397,15 @@ def stats(ctx: click.Context) -> None:
         s = get_stats(conn)
 
         console.print(Panel(BANNER, style="bold"))
+
+        # Database size
+        db_bytes = get_db_size(conn)
+        db_mb = db_bytes / (1024 * 1024)
+        size_str = f"Database: {db_mb:.1f} MB"
+        if db_mb > DB_SIZE_WARN_MB:
+            console.print(f"[bold yellow]WARNING: {size_str} (exceeds {DB_SIZE_WARN_MB} MB threshold)[/bold yellow]")
+        else:
+            console.print(f"[dim]{size_str}[/dim]")
 
         # Summary counts
         summary_table = Table(title="Summary", show_header=False, box=None)
@@ -396,5 +438,60 @@ def stats(ctx: click.Context) -> None:
             for prov, count in by_provider.items():
                 prov_table.add_row(prov, str(count))
             console.print(prov_table)
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# 9. diff
+# ---------------------------------------------------------------------------
+@cli.command()
+@click.argument("session_a", type=int)
+@click.argument("session_b", type=int)
+@click.pass_context
+def diff(ctx: click.Context, session_a: int, session_b: int) -> None:
+    """Compare tag profiles between two sessions."""
+    conn = _get_conn(ctx)
+    try:
+        result = diff_sessions(conn, session_a, session_b)
+
+        table = Table(title=f"Diff: Session {session_a} vs Session {session_b}", show_lines=True)
+        table.add_column("Tag Type", style="bold red", width=15)
+        table.add_column(f"Session {session_a}", justify="right", style="cyan", width=12)
+        table.add_column(f"Session {session_b}", justify="right", style="green", width=12)
+        table.add_column("Status", width=15)
+
+        count_diff = result["count_diff_by_type"]
+        for tag_type, (count_a, count_b) in count_diff.items():
+            if tag_type in result["tags_only_a"]:
+                status = "[yellow]only in A[/yellow]"
+            elif tag_type in result["tags_only_b"]:
+                status = "[yellow]only in B[/yellow]"
+            else:
+                status = "[dim]both[/dim]"
+            table.add_row(tag_type, str(count_a), str(count_b), status)
+
+        console.print(table)
+
+        # Summary line
+        new_in_b = result["tags_only_b"]
+        count_diff_items = result["count_diff_by_type"]
+        new_findings = sum(
+            count_diff_items[t][1] - count_diff_items[t][0]
+            for t in count_diff_items
+            if count_diff_items[t][1] > count_diff_items[t][0]
+        )
+        if new_findings > 0:
+            console.print(
+                f"\n[bold]Session {session_b} has {new_findings} new "
+                f"{_plural(new_findings, 'finding')} vs Session {session_a}[/bold]"
+            )
+        elif new_in_b:
+            console.print(
+                f"\n[bold]Session {session_b} has {len(new_in_b)} new tag "
+                f"{_plural(len(new_in_b), 'type')} vs Session {session_a}[/bold]"
+            )
+        else:
+            console.print(f"\n[dim]No new findings in Session {session_b} vs Session {session_a}[/dim]")
     finally:
         conn.close()

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import csv
+import io
+import json
 import sqlite3
 
 from chatmap.db import get_conversation_messages, get_tags, list_conversations
@@ -164,3 +167,131 @@ def export_multiple(
         parts.append(export_conversation(conn, cid, tag_filter=tag_filter))
 
     return "\n".join(parts)
+
+
+def export_json(
+    conn: sqlite3.Connection,
+    conversation_ids: list[int],
+    tag_filter: str | None = None,
+) -> str:
+    """Export conversations as a JSON string with structured data.
+
+    Args:
+        conn: Database connection.
+        conversation_ids: List of conversation IDs to export.
+        tag_filter: If set, only include messages that have tags of this type.
+
+    Returns:
+        JSON string with conversations, messages, and tags.
+    """
+    conversations = []
+    for cid in conversation_ids:
+        meta = _get_conversation_meta(conn, cid)
+        if meta is None:
+            continue
+
+        messages = get_conversation_messages(conn, cid)
+
+        if tag_filter:
+            messages = [
+                msg for msg in messages
+                if any(t["tag_type"] == tag_filter for t in msg.get("tags", []))
+            ]
+
+        msg_list = []
+        for msg in messages:
+            tags = msg.get("tags", [])
+            if tag_filter:
+                tags = [t for t in tags if t["tag_type"] == tag_filter]
+            msg_list.append({
+                "message_id": msg.get("id"),
+                "direction": msg.get("direction"),
+                "role": msg.get("role"),
+                "content": msg.get("content"),
+                "tags": [
+                    {
+                        "tag_type": t.get("tag_type"),
+                        "tag_value": t.get("tag_value"),
+                        "pattern": t.get("pattern"),
+                        "confidence": t.get("confidence"),
+                    }
+                    for t in tags
+                ],
+            })
+
+        conversations.append({
+            "conversation_id": cid,
+            "endpoint": meta.get("endpoint"),
+            "model": meta.get("model"),
+            "provider": meta.get("provider"),
+            "session_name": meta.get("session_name"),
+            "started_at": meta.get("started_at"),
+            "messages": msg_list,
+        })
+
+    return json.dumps({"conversations": conversations}, indent=2)
+
+
+def export_csv(
+    conn: sqlite3.Connection,
+    conversation_ids: list[int],
+    tag_filter: str | None = None,
+) -> str:
+    """Export conversations as a CSV string.
+
+    Columns: conversation_id, message_id, direction, role, content,
+             tag_type, tag_value, pattern, confidence
+
+    Args:
+        conn: Database connection.
+        conversation_ids: List of conversation IDs to export.
+        tag_filter: If set, only include messages that have tags of this type.
+
+    Returns:
+        CSV string.
+    """
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow([
+        "conversation_id", "message_id", "direction", "role", "content",
+        "tag_type", "tag_value", "pattern", "confidence",
+    ])
+
+    for cid in conversation_ids:
+        messages = get_conversation_messages(conn, cid)
+
+        if tag_filter:
+            messages = [
+                msg for msg in messages
+                if any(t["tag_type"] == tag_filter for t in msg.get("tags", []))
+            ]
+
+        for msg in messages:
+            tags = msg.get("tags", [])
+            if tag_filter:
+                tags = [t for t in tags if t["tag_type"] == tag_filter]
+
+            if tags:
+                for t in tags:
+                    writer.writerow([
+                        cid,
+                        msg.get("id"),
+                        msg.get("direction"),
+                        msg.get("role"),
+                        msg.get("content"),
+                        t.get("tag_type"),
+                        t.get("tag_value"),
+                        t.get("pattern"),
+                        t.get("confidence"),
+                    ])
+            else:
+                writer.writerow([
+                    cid,
+                    msg.get("id"),
+                    msg.get("direction"),
+                    msg.get("role"),
+                    msg.get("content"),
+                    "", "", "", "",
+                ])
+
+    return output.getvalue()

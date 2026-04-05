@@ -93,14 +93,14 @@ class TestCLIBasics:
         result = runner.invoke(cli, ["--version"])
         assert result.exit_code == 0
         assert "chatmap" in result.output
-        assert "0.3.0" in result.output
+        assert "0.4.0" in result.output
 
     def test_help_shows_all_commands(self, runner):
         result = runner.invoke(cli, ["--help"])
         assert result.exit_code == 0
         assert "chatmap" in result.output
-        # All 8 commands should appear
-        for cmd in ["proxy", "import", "search", "list", "show", "tags", "export", "stats"]:
+        # All 9 commands should appear
+        for cmd in ["proxy", "import", "search", "list", "show", "tags", "export", "stats", "diff"]:
             assert cmd in result.output
 
     def test_help_shows_banner(self, runner):
@@ -367,8 +367,197 @@ class TestExportTagType:
         assert result.exit_code != 2
 
 
+class TestExportFormats:
+    def test_export_json(self, runner, db_path):
+        result = runner.invoke(cli, ["--db", db_path, "export", "1", "-f", "json"])
+        assert result.exit_code == 0
+        assert "conversation_id" in result.output
+        assert "messages" in result.output
+
+    def test_export_csv(self, runner, db_path):
+        result = runner.invoke(cli, ["--db", db_path, "export", "1", "-f", "csv"])
+        assert result.exit_code == 0
+        assert "conversation_id" in result.output
+        assert "message_id" in result.output
+
+    def test_export_markdown_default(self, runner, db_path):
+        result = runner.invoke(cli, ["--db", db_path, "export", "1"])
+        assert result.exit_code == 0
+        assert "## Conversation #1" in result.output
+
+    def test_export_json_to_file(self, runner, db_path, tmp_path):
+        out_file = str(tmp_path / "out.json")
+        result = runner.invoke(cli, ["--db", db_path, "export", "1", "-f", "json", "-o", out_file])
+        assert result.exit_code == 0
+        with open(out_file) as f:
+            content = f.read()
+        assert "conversation_id" in content
+
+    def test_export_csv_to_file(self, runner, db_path, tmp_path):
+        out_file = str(tmp_path / "out.csv")
+        result = runner.invoke(cli, ["--db", db_path, "export", "1", "-f", "csv", "-o", out_file])
+        assert result.exit_code == 0
+        with open(out_file) as f:
+            content = f.read()
+        assert "conversation_id" in content
+
+
+class TestDiffCommand:
+    @pytest.fixture
+    def diff_db_path(self, tmp_path):
+        """Create a DB with two sessions having different tag profiles."""
+        from chatmap.db import (
+            create_session,
+            get_or_create_conversation,
+            init_db,
+            insert_message,
+            insert_tag,
+        )
+
+        path = str(tmp_path / "diff_test.db")
+        conn = sqlite3.connect(path)
+        conn.row_factory = sqlite3.Row
+        init_db(conn)
+
+        # Session 1: has credential tag
+        sid1 = create_session(conn, name="session-1")
+        conv1 = get_or_create_conversation(
+            conn, sid1, "https://api.openai.com/v1/chat/completions", "gpt-4", "openai"
+        )
+        msg1 = insert_message(conn, conv1, "response", content="DB_PASS=secret", role="assistant")
+        insert_tag(conn, msg1, "credential", "DB_PASS=secret", pattern="password_assignment")
+
+        # Session 2: has credential + breadcrumb tags
+        sid2 = create_session(conn, name="session-2")
+        conv2 = get_or_create_conversation(
+            conn, sid2, "https://api.openai.com/v1/chat/completions", "gpt-4", "openai"
+        )
+        msg2 = insert_message(conn, conv2, "response", content="ADMIN_PW=pw123", role="assistant")
+        insert_tag(conn, msg2, "credential", "ADMIN_PW=pw123", pattern="password_assignment")
+        msg3 = insert_message(conn, conv2, "response", content="ROOT_PW=root", role="assistant")
+        insert_tag(conn, msg3, "credential", "ROOT_PW=root", pattern="password_assignment")
+        msg4 = insert_message(conn, conv2, "response", content="10.0.0.1 open", role="assistant")
+        insert_tag(conn, msg4, "breadcrumb", "10.0.0.1", pattern="ipv4")
+
+        conn.commit()
+        conn.close()
+        return path
+
+    def test_diff_basic(self, runner, diff_db_path):
+        result = runner.invoke(cli, ["--db", diff_db_path, "diff", "1", "2"])
+        assert result.exit_code == 0
+        assert "credential" in result.output
+        assert "breadcrumb" in result.output
+
+    def test_diff_shows_session_ids(self, runner, diff_db_path):
+        result = runner.invoke(cli, ["--db", diff_db_path, "diff", "1", "2"])
+        assert result.exit_code == 0
+        assert "Session 1" in result.output
+        assert "Session 2" in result.output
+
+    def test_diff_shows_new_findings(self, runner, diff_db_path):
+        result = runner.invoke(cli, ["--db", diff_db_path, "diff", "1", "2"])
+        assert result.exit_code == 0
+        # Session 2 has more findings than session 1
+        assert "new" in result.output.lower()
+
+    def test_diff_empty_sessions(self, runner, tmp_path):
+        from chatmap.db import create_session, init_db
+
+        path = str(tmp_path / "empty_diff.db")
+        conn = sqlite3.connect(path)
+        conn.row_factory = sqlite3.Row
+        init_db(conn)
+        create_session(conn, name="a")
+        create_session(conn, name="b")
+        conn.commit()
+        conn.close()
+
+        result = runner.invoke(cli, ["--db", path, "diff", "1", "2"])
+        assert result.exit_code == 0
+
+
+class TestStatsDbSize:
+    def test_stats_shows_database_size(self, runner, db_path):
+        result = runner.invoke(cli, ["--db", db_path, "stats"])
+        assert result.exit_code == 0
+        assert "Database:" in result.output
+        assert "MB" in result.output
+
+
 class TestEnvVar:
     def test_db_from_env(self, runner, db_path):
         result = runner.invoke(cli, ["stats"], env={"CHATMAP_DB": db_path})
         assert result.exit_code == 0
         assert "Sessions" in result.output
+
+
+class TestPatternsOption:
+    def test_patterns_in_help(self, runner):
+        result = runner.invoke(cli, ["--help"])
+        assert "--patterns" in result.output
+
+    def test_patterns_passed_to_import(self, runner, db_path, tmp_path):
+        """--patterns flag threads through to import_file."""
+        patterns_file = tmp_path / "patterns.yaml"
+        patterns_file.write_text("patterns: {}\n")
+        input_file = tmp_path / "test.jsonl"
+        input_file.write_text('{"test": true}\n')
+
+        mock_importer = MagicMock()
+        mock_importer.import_file.return_value = {"messages": 1, "conversations": 1, "tags": 0}
+
+        with patch.dict("sys.modules", {"chatmap.importer": mock_importer}):
+            with patch("chatmap.cli.console"):
+                result = runner.invoke(
+                    cli,
+                    ["--db", db_path, "--patterns", str(patterns_file), "import", str(input_file)],
+                )
+                assert result.exit_code == 0
+                call_kwargs = mock_importer.import_file.call_args
+                assert call_kwargs[1].get("custom_patterns_path") == str(patterns_file)
+
+    def test_patterns_env_var(self, runner, db_path, tmp_path):
+        """CHATMAP_PATTERNS env var sets the patterns path."""
+        patterns_file = tmp_path / "patterns.yaml"
+        patterns_file.write_text("patterns: {}\n")
+        input_file = tmp_path / "test.jsonl"
+        input_file.write_text('{"test": true}\n')
+
+        mock_importer = MagicMock()
+        mock_importer.import_file.return_value = {"messages": 1, "conversations": 1, "tags": 0}
+
+        with patch.dict("sys.modules", {"chatmap.importer": mock_importer}):
+            with patch("chatmap.cli.console"):
+                result = runner.invoke(
+                    cli,
+                    ["--db", db_path, "import", str(input_file)],
+                    env={"CHATMAP_PATTERNS": str(patterns_file)},
+                )
+                assert result.exit_code == 0
+                call_kwargs = mock_importer.import_file.call_args
+                assert call_kwargs[1].get("custom_patterns_path") == str(patterns_file)
+
+    def test_default_patterns_file(self, runner, db_path, tmp_path, monkeypatch):
+        """When no --patterns given, ~/.chatmap/patterns.yaml is used if it exists."""
+        chatmap_dir = tmp_path / ".chatmap"
+        chatmap_dir.mkdir()
+        patterns_file = chatmap_dir / "patterns.yaml"
+        patterns_file.write_text("patterns: {}\n")
+
+        monkeypatch.setenv("HOME", str(tmp_path))
+        input_file = tmp_path / "test.jsonl"
+        input_file.write_text('{"test": true}\n')
+
+        mock_importer = MagicMock()
+        mock_importer.import_file.return_value = {"messages": 1, "conversations": 1, "tags": 0}
+
+        with patch.dict("sys.modules", {"chatmap.importer": mock_importer}):
+            with patch("chatmap.cli.console"):
+                result = runner.invoke(
+                    cli,
+                    ["--db", db_path, "import", str(input_file)],
+                )
+                assert result.exit_code == 0
+                call_kwargs = mock_importer.import_file.call_args
+                assert call_kwargs[1].get("custom_patterns_path") == str(patterns_file)

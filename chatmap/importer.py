@@ -341,6 +341,7 @@ def import_file(
     path: str,
     fmt: str = "auto",
     session_name: str | None = None,
+    custom_patterns_path: str | None = None,
 ) -> dict:
     """Import conversations from a file.
 
@@ -349,6 +350,7 @@ def import_file(
         path: Path to the file to import.
         fmt: Format hint ('auto', 'jsonl', 'json', 'chatgpt').
         session_name: Optional session name. Defaults to filename.
+        custom_patterns_path: Optional path to YAML custom patterns file.
 
     Returns:
         {'conversations': int, 'messages': int, 'tags': int, 'errors': int}
@@ -358,7 +360,7 @@ def import_file(
         session_name = f"import-{p.stem}"
 
     session_id = create_session(conn, name=session_name)
-    tagger = AutoTagger()
+    tagger = AutoTagger(custom_patterns_path=custom_patterns_path)
 
     if fmt == "auto":
         fmt = _detect_format(path)

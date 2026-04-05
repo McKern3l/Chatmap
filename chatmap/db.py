@@ -339,6 +339,61 @@ def get_tags(
     return [dict(r) for r in rows]
 
 
+def get_session_tags(conn: sqlite3.Connection, session_id: int) -> dict[str, int]:
+    """Return tag counts grouped by type for a session."""
+    rows = conn.execute(
+        """SELECT t.tag_type, COUNT(*) AS c
+           FROM tags t
+           JOIN messages m ON m.id = t.message_id
+           JOIN conversations cv ON cv.id = m.conversation_id
+           WHERE cv.session_id = ?
+           GROUP BY t.tag_type
+           ORDER BY c DESC""",
+        (session_id,),
+    ).fetchall()
+    return {r["tag_type"]: r["c"] for r in rows}
+
+
+def diff_sessions(
+    conn: sqlite3.Connection, session_id_a: int, session_id_b: int
+) -> dict:
+    """Compare tag profiles between two sessions.
+
+    Returns dict with:
+        tags_only_a: set of tag types only in session A
+        tags_only_b: set of tag types only in session B
+        tags_both: set of tag types in both sessions
+        count_diff_by_type: dict mapping tag_type -> (count_a, count_b)
+    """
+    tags_a = get_session_tags(conn, session_id_a)
+    tags_b = get_session_tags(conn, session_id_b)
+
+    types_a = set(tags_a.keys())
+    types_b = set(tags_b.keys())
+
+    all_types = types_a | types_b
+    count_diff = {}
+    for t in sorted(all_types):
+        count_diff[t] = (tags_a.get(t, 0), tags_b.get(t, 0))
+
+    return {
+        "tags_only_a": types_a - types_b,
+        "tags_only_b": types_b - types_a,
+        "tags_both": types_a & types_b,
+        "count_diff_by_type": count_diff,
+    }
+
+
+DB_SIZE_WARN_MB = 500
+
+
+def get_db_size(conn: sqlite3.Connection) -> int:
+    """Return database file size in bytes via PRAGMA page_count * page_size."""
+    page_count = conn.execute("PRAGMA page_count").fetchone()[0]
+    page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+    return page_count * page_size
+
+
 def get_stats(conn: sqlite3.Connection) -> dict:
     """Summary statistics for the database."""
     stats = {}

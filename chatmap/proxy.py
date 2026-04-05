@@ -1,13 +1,16 @@
 """mitmproxy addon for intercepting LLM API traffic."""
 
 import json
+import sys
 import time
 from pathlib import Path
 
 from chatmap.db import (
+    DB_SIZE_WARN_MB,
     create_session,
     end_session,
     get_db,
+    get_db_size,
     get_or_create_conversation,
     init_db,
     insert_message,
@@ -62,18 +65,28 @@ def _is_llm_traffic(url: str, request_body: str | None = None) -> bool:
 class ChatmapAddon:
     """mitmproxy addon that captures LLM API conversations to SQLite."""
 
-    def __init__(self, db_path: str | None = None, session_name: str | None = None):
+    def __init__(
+        self,
+        db_path: str | None = None,
+        session_name: str | None = None,
+        max_db_size_mb: int | None = None,
+        custom_patterns_path: str | None = None,
+    ):
         """Initialize the addon with database and session.
 
         Args:
             db_path: Path to SQLite database file. Defaults to ~/.chatmap/chatmap.db.
             session_name: Human-readable name for this capture session.
+            max_db_size_mb: If set, log warning to stderr when DB exceeds this size (MB).
+            custom_patterns_path: Optional path to YAML custom patterns file.
         """
         self.conn = get_db(db_path)
         init_db(self.conn)
         self.session_id = create_session(self.conn, name=session_name)
-        self.tagger = AutoTagger()
+        self.tagger = AutoTagger(custom_patterns_path=custom_patterns_path)
         self._request_times: dict[str, float] = {}
+        self._max_db_size_mb = max_db_size_mb
+        self._message_count = 0
 
     def request(self, flow) -> None:
         """Record request start time for duration calculation."""
@@ -183,6 +196,18 @@ class ChatmapAddon:
                     confidence=tag.get("confidence", 1.0),
                 )
 
+        # Check DB size every 1000 messages
+        self._message_count += 2  # request + response
+        if self._max_db_size_mb is not None and self._message_count % 1000 < 2:
+            db_bytes = get_db_size(self.conn)
+            db_mb = db_bytes / (1024 * 1024)
+            if db_mb > self._max_db_size_mb:
+                print(
+                    f"WARNING: Database size {db_mb:.1f} MB exceeds "
+                    f"--max-db-size threshold of {self._max_db_size_mb} MB",
+                    file=sys.stderr,
+                )
+
     def done(self) -> None:
         """Clean up when proxy shuts down."""
         if hasattr(self, "conn") and self.conn:
@@ -195,6 +220,8 @@ def start_proxy(
     port: int = 8080,
     db_path: str | None = None,
     session_name: str | None = None,
+    max_db_size_mb: int | None = None,
+    custom_patterns_path: str | None = None,
 ) -> None:
     """Launch mitmproxy with the ChatmapAddon.
 
@@ -203,6 +230,8 @@ def start_proxy(
         port: Listen port. Default 8080.
         db_path: Path to SQLite database.
         session_name: Human-readable session name.
+        max_db_size_mb: If set, warn when DB exceeds this size in MB.
+        custom_patterns_path: Optional path to YAML custom patterns file.
     """
     try:
         from mitmproxy.options import Options
@@ -212,7 +241,12 @@ def start_proxy(
             "mitmproxy is required for proxy mode. Install with: pip install mitmproxy"
         )
 
-    addon = ChatmapAddon(db_path=db_path, session_name=session_name)
+    addon = ChatmapAddon(
+        db_path=db_path,
+        session_name=session_name,
+        max_db_size_mb=max_db_size_mb,
+        custom_patterns_path=custom_patterns_path,
+    )
 
     opts = Options(listen_host=host, listen_port=port)
     master = DumpMaster(opts)

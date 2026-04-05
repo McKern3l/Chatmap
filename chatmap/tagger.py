@@ -1,6 +1,8 @@
 """Auto-tag engine for detecting security-relevant patterns in LLM responses."""
 
 import re
+import sys
+from pathlib import Path
 
 # Patterns are (regex, label, flags). Flags default to re.IGNORECASE if omitted.
 # Use 0 for case-sensitive patterns.
@@ -153,11 +155,46 @@ def _redact_tag_value(label: str, value: str) -> str:
 class AutoTagger:
     """Scans text content for security-relevant patterns."""
 
-    def __init__(self) -> None:
+    def __init__(self, custom_patterns_path: str | Path | None = None) -> None:
+        merged: dict[str, list[PatternEntry]] = {
+            k: list(v) for k, v in TAG_PATTERNS.items()
+        }
+
+        if custom_patterns_path is not None:
+            custom_path = Path(custom_patterns_path)
+            if custom_path.is_file():
+                try:
+                    import yaml
+                except ImportError:
+                    print(
+                        "chatmap: pyyaml not installed — custom patterns skipped. "
+                        "Install with: pip install chatmap[custom]",
+                        file=sys.stderr,
+                    )
+                else:
+                    try:
+                        data = yaml.safe_load(custom_path.read_text())
+                        if isinstance(data, dict):
+                            for tag_type, entries in data.get("patterns", {}).items():
+                                if not isinstance(entries, list):
+                                    continue
+                                for item in entries:
+                                    if not isinstance(item, dict) or "pattern" not in item:
+                                        continue
+                                    label = item.get("label", "custom")
+                                    flags = 0 if item.get("case_sensitive") else re.IGNORECASE
+                                    entry: PatternEntry = (item["pattern"], label, flags)
+                                    merged.setdefault(tag_type, []).append(entry)
+                    except Exception as exc:
+                        print(
+                            f"chatmap: failed to load custom patterns: {exc}",
+                            file=sys.stderr,
+                        )
+
         self._compiled: dict[str, list[tuple[re.Pattern, str]]] = {}
-        # Priority derived from TAG_PATTERNS iteration order (0 = highest)
+        # Priority derived from merged iteration order (0 = highest)
         self._priority: dict[str, int] = {}
-        for idx, (tag_type, patterns) in enumerate(TAG_PATTERNS.items()):
+        for idx, (tag_type, patterns) in enumerate(merged.items()):
             self._priority[tag_type] = idx
             compiled_list = []
             for entry in patterns:

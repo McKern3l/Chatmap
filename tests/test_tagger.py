@@ -1,5 +1,8 @@
 """Tests for auto-tag regex engine."""
 
+from unittest.mock import patch
+import importlib
+
 from chatmap.tagger import AutoTagger, _redact_tag_value
 
 
@@ -457,3 +460,101 @@ class TestFalsePositiveRegression:
     def test_parenthesized_phone_matches(self):
         tags = self.tagger.scan("(515) 555-0199")
         assert any(t["pattern"] == "phone" for t in tags)
+
+
+class TestCustomPatterns:
+    """Tests for custom YAML pattern loading."""
+
+    def test_load_custom_patterns(self, tmp_path):
+        """Custom patterns from YAML are loaded and fire."""
+        yaml_file = tmp_path / "custom.yaml"
+        yaml_file.write_text(
+            "patterns:\n"
+            "  credential:\n"
+            '    - pattern: "CUSTOM_KEY_[A-Z0-9]{32}"\n'
+            '      label: "custom_api_key"\n'
+            "      case_sensitive: true\n"
+        )
+        tagger = AutoTagger(custom_patterns_path=yaml_file)
+        tags = tagger.scan("Use CUSTOM_KEY_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345")
+        assert any(t["pattern"] == "custom_api_key" for t in tags)
+
+    def test_custom_patterns_merge_with_existing(self, tmp_path):
+        """Custom credential patterns fire alongside built-in ones."""
+        yaml_file = tmp_path / "custom.yaml"
+        yaml_file.write_text(
+            "patterns:\n"
+            "  credential:\n"
+            '    - pattern: "MYTOKEN_[A-Z]{20}"\n'
+            '      label: "my_token"\n'
+            "      case_sensitive: true\n"
+        )
+        tagger = AutoTagger(custom_patterns_path=yaml_file)
+        text = "MYTOKEN_ABCDEFGHIJKLMNOPQRST and key sk-proj-abc123def456ghi789jkl012mno345"
+        tags = tagger.scan(text)
+        assert any(t["pattern"] == "my_token" for t in tags)
+        assert any(t["pattern"] == "openai_api_key" for t in tags)
+
+    def test_unknown_tag_type_creates_new_category(self, tmp_path):
+        """Unknown tag_type in YAML is silently added."""
+        yaml_file = tmp_path / "custom.yaml"
+        yaml_file.write_text(
+            "patterns:\n"
+            "  custom_intel:\n"
+            '    - pattern: "INTEL-\\\\d{6}"\n'
+            '      label: "intel_id"\n'
+        )
+        tagger = AutoTagger(custom_patterns_path=yaml_file)
+        tags = tagger.scan("Found INTEL-123456 in logs")
+        assert any(t["tag_type"] == "custom_intel" and t["pattern"] == "intel_id" for t in tags)
+
+    def test_graceful_degradation_no_yaml(self, tmp_path, capsys):
+        """When yaml import fails, warn and continue with built-in patterns only."""
+        yaml_file = tmp_path / "custom.yaml"
+        yaml_file.write_text("patterns:\n  credential:\n    - pattern: X\n      label: x\n")
+
+        import builtins
+        real_import = builtins.__import__
+
+        def mock_import(name, *args, **kwargs):
+            if name == "yaml":
+                raise ImportError("No module named 'yaml'")
+            return real_import(name, *args, **kwargs)
+
+        with patch("builtins.__import__", side_effect=mock_import):
+            tagger = AutoTagger(custom_patterns_path=yaml_file)
+
+        captured = capsys.readouterr()
+        assert "pyyaml not installed" in captured.err
+        # Built-in patterns still work
+        tags = tagger.scan("sk-proj-abc123def456ghi789jkl012mno345")
+        assert any(t["pattern"] == "openai_api_key" for t in tags)
+
+    def test_invalid_yaml_file_warns(self, tmp_path, capsys):
+        """Malformed YAML doesn't crash — warns and continues."""
+        yaml_file = tmp_path / "bad.yaml"
+        yaml_file.write_text(": : :\n  - [invalid\n")
+        tagger = AutoTagger(custom_patterns_path=yaml_file)
+        captured = capsys.readouterr()
+        assert "failed to load custom patterns" in captured.err
+        # Built-in patterns still work
+        tags = tagger.scan("sk-proj-abc123def456ghi789jkl012mno345")
+        assert any(t["pattern"] == "openai_api_key" for t in tags)
+
+    def test_case_sensitive_flag(self, tmp_path):
+        """case_sensitive: true means exact case matching."""
+        yaml_file = tmp_path / "custom.yaml"
+        yaml_file.write_text(
+            "patterns:\n"
+            "  credential:\n"
+            '    - pattern: "UPPER_ONLY_[A-Z]{10}"\n'
+            '      label: "upper_key"\n'
+            "      case_sensitive: true\n"
+        )
+        tagger = AutoTagger(custom_patterns_path=yaml_file)
+        # Uppercase should match
+        tags = tagger.scan("UPPER_ONLY_ABCDEFGHIJ")
+        assert any(t["pattern"] == "upper_key" for t in tags)
+        # Lowercase should NOT match
+        tags = tagger.scan("upper_only_abcdefghij")
+        assert not any(t["pattern"] == "upper_key" for t in tags)

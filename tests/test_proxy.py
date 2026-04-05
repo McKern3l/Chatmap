@@ -386,3 +386,55 @@ class TestRedactHeaders:
         assert result["x-api-key"] == "[REDACTED]"
         assert result["Content-Type"] == "application/json"
         assert result["Accept"] == "*/*"
+
+
+class TestMaxDbSize:
+    def test_addon_accepts_max_db_size(self, tmp_path):
+        db_path = str(tmp_path / "test.db")
+        addon = ChatmapAddon(db_path=db_path, session_name="size-test", max_db_size_mb=100)
+        assert addon._max_db_size_mb == 100
+        assert addon._message_count == 0
+        addon.conn.close()
+
+    def test_addon_without_max_db_size(self, tmp_path):
+        db_path = str(tmp_path / "test.db")
+        addon = ChatmapAddon(db_path=db_path, session_name="no-size-test")
+        assert addon._max_db_size_mb is None
+        addon.conn.close()
+
+    def test_message_count_increments(self, tmp_path):
+        db_path = str(tmp_path / "test.db")
+        addon = ChatmapAddon(db_path=db_path, session_name="count-test", max_db_size_mb=1)
+
+        url = "https://api.openai.com/v1/chat/completions"
+        flow = _make_flow(url, OPENAI_REQUEST, OPENAI_RESPONSE)
+
+        addon.request(flow)
+        addon.response(flow)
+
+        # Each response() call adds 2 (request + response message)
+        assert addon._message_count == 2
+        addon.conn.close()
+
+    def test_size_warning_on_stderr(self, tmp_path, capsys):
+        """When DB exceeds max_db_size_mb, a warning is printed to stderr."""
+        db_path = str(tmp_path / "test.db")
+        # Set threshold to 0 so it always triggers
+        addon = ChatmapAddon(db_path=db_path, session_name="warn-test", max_db_size_mb=0)
+
+        url = "https://api.openai.com/v1/chat/completions"
+
+        # We need to hit the 1000-message check boundary.
+        # Since _message_count starts at 0, the first response() sets it to 2.
+        # The check triggers when _message_count % 1000 < 2, which is true at 0 (after +=2 -> 2, 2%1000=2, not <2).
+        # So we need to reach exactly 1000. Let's manually set the count.
+        addon._message_count = 998
+        flow = _make_flow(url, OPENAI_REQUEST, OPENAI_RESPONSE)
+        addon.request(flow)
+        addon.response(flow)
+        # Now _message_count = 1000, 1000 % 1000 = 0 < 2 -> triggers check
+
+        captured = capsys.readouterr()
+        assert "WARNING" in captured.err
+        assert "exceeds" in captured.err
+        addon.conn.close()

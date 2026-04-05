@@ -1,12 +1,22 @@
 """Tests for markdown evidence exporter."""
 
+import csv
+import io
+import json
+
 from chatmap.db import (
     create_session,
     get_or_create_conversation,
     insert_message,
     insert_tag,
 )
-from chatmap.exporter import _annotate_content, export_conversation, export_multiple
+from chatmap.exporter import (
+    _annotate_content,
+    export_conversation,
+    export_csv,
+    export_json,
+    export_multiple,
+)
 
 
 class TestAnnotateContent:
@@ -149,3 +159,106 @@ class TestCodeFence:
         last_fence = fence_lines[-1]
         inner = "\n".join(lines[first_fence + 1 : last_fence])
         assert "```python" in inner
+
+
+class TestExportJSON:
+    def test_basic_json_export(self, populated_db):
+        result = export_json(populated_db, [1])
+        data = json.loads(result)
+        assert "conversations" in data
+        assert len(data["conversations"]) == 1
+        conv = data["conversations"][0]
+        assert conv["conversation_id"] == 1
+        assert conv["provider"] == "openai"
+        assert conv["model"] == "gpt-4"
+        assert len(conv["messages"]) >= 2
+
+    def test_json_messages_have_tags(self, populated_db):
+        result = export_json(populated_db, [1])
+        data = json.loads(result)
+        msgs = data["conversations"][0]["messages"]
+        tagged = [m for m in msgs if m["tags"]]
+        assert len(tagged) >= 1
+        tag = tagged[0]["tags"][0]
+        assert "tag_type" in tag
+        assert "tag_value" in tag
+
+    def test_json_multiple_conversations(self, populated_db):
+        result = export_json(populated_db, [1, 2, 3])
+        data = json.loads(result)
+        assert len(data["conversations"]) == 3
+
+    def test_json_tag_filter(self, populated_db):
+        result = export_json(populated_db, [1, 2], tag_filter="credential")
+        data = json.loads(result)
+        # Conversation 1 has no credential tags on messages, so no messages
+        conv1 = [c for c in data["conversations"] if c["conversation_id"] == 1]
+        if conv1:
+            assert len(conv1[0]["messages"]) == 0
+        # Conversation 2 has credential tag
+        conv2 = [c for c in data["conversations"] if c["conversation_id"] == 2]
+        assert len(conv2) == 1
+        assert len(conv2[0]["messages"]) >= 1
+
+    def test_json_nonexistent_conversation(self, populated_db):
+        result = export_json(populated_db, [999])
+        data = json.loads(result)
+        assert len(data["conversations"]) == 0
+
+    def test_json_empty_list(self, populated_db):
+        result = export_json(populated_db, [])
+        data = json.loads(result)
+        assert data["conversations"] == []
+
+
+class TestExportCSV:
+    def test_basic_csv_export(self, populated_db):
+        result = export_csv(populated_db, [1])
+        reader = csv.reader(io.StringIO(result))
+        rows = list(reader)
+        header = rows[0]
+        assert "conversation_id" in header
+        assert "message_id" in header
+        assert "direction" in header
+        assert "tag_type" in header
+        assert len(rows) >= 2  # header + at least one data row
+
+    def test_csv_has_tag_data(self, populated_db):
+        result = export_csv(populated_db, [2])
+        reader = csv.reader(io.StringIO(result))
+        rows = list(reader)
+        header = rows[0]
+        tag_type_idx = header.index("tag_type")
+        data_rows = rows[1:]
+        tagged = [r for r in data_rows if r[tag_type_idx]]
+        assert len(tagged) >= 1
+        assert tagged[0][tag_type_idx] == "credential"
+
+    def test_csv_multiple_conversations(self, populated_db):
+        result = export_csv(populated_db, [1, 2, 3])
+        reader = csv.reader(io.StringIO(result))
+        rows = list(reader)
+        header = rows[0]
+        cid_idx = header.index("conversation_id")
+        conv_ids = {r[cid_idx] for r in rows[1:]}
+        assert "1" in conv_ids
+        assert "2" in conv_ids
+        assert "3" in conv_ids
+
+    def test_csv_tag_filter(self, populated_db):
+        result = export_csv(populated_db, [1, 2], tag_filter="credential")
+        reader = csv.reader(io.StringIO(result))
+        rows = list(reader)
+        header = rows[0]
+        tag_type_idx = header.index("tag_type")
+        data_rows = rows[1:]
+        # Only credential tags should appear
+        for row in data_rows:
+            if row[tag_type_idx]:
+                assert row[tag_type_idx] == "credential"
+
+    def test_csv_empty_list(self, populated_db):
+        result = export_csv(populated_db, [])
+        reader = csv.reader(io.StringIO(result))
+        rows = list(reader)
+        assert len(rows) == 1  # header only

@@ -2,6 +2,20 @@
 
 All notable changes to Chatmap will be documented in this file.
 
+## [0.4.0] - 2026-04-05
+
+New features: session diffing, multi-format export, custom tagger patterns, DB size awareness.
+
+### Added
+
+- **Session diffing** — `chatmap diff <session_a> <session_b>` compares tag profiles across capture sessions with Rich table output and summary
+- **JSON export** — `chatmap export -f json` outputs structured JSON with conversations, messages, and tags
+- **CSV export** — `chatmap export -f csv` outputs flat CSV (conversation_id, message_id, direction, role, content, tag_type, tag_value, pattern, confidence)
+- **Custom tagger patterns** — load additional detection patterns from YAML via `--patterns` flag, `CHATMAP_PATTERNS` env var, or `~/.chatmap/patterns.yaml` auto-detection. Graceful degradation without PyYAML.
+- **DB size in stats** — `chatmap stats` now shows database file size with warning when over 500 MB
+- **Proxy size limit** — `chatmap proxy --max-db-size 500` warns to stderr when DB exceeds threshold (checked every 1000 messages)
+- 46 new tests (277 → 323)
+
 ## [0.3.0] - 2026-04-05
 
 UX polish and generalized overlap suppression.
