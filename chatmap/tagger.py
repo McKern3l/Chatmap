@@ -196,8 +196,8 @@ class AutoTagger:
                         }
                     )
 
-                    # Record connection_string spans for overlap suppression
-                    if label == "connection_string":
+                    # Record spans that contain @ symbols to suppress email FPs
+                    if label in ("connection_string", "url_credentials"):
                         credential_spans.append((match.start(), match.end()))
 
         return results
