@@ -26,6 +26,23 @@ _LLM_URL_FRAGMENTS = (
     "/api/chat",
 )
 
+# Headers that carry credentials — redact before storage
+_SENSITIVE_HEADERS = frozenset({
+    "authorization",
+    "x-api-key",
+    "api-key",
+    "x-auth-token",
+    "proxy-authorization",
+})
+
+
+def _redact_headers(headers: dict) -> dict:
+    """Strip sensitive headers, replacing values with a redaction marker."""
+    return {
+        k: "[REDACTED]" if k.lower() in _SENSITIVE_HEADERS else v
+        for k, v in headers.items()
+    }
+
 
 def _is_llm_traffic(url: str, request_body: str | None = None) -> bool:
     """Check if a URL + body looks like LLM API traffic."""
@@ -102,7 +119,7 @@ class ChatmapAddon:
         if start_time is not None:
             duration_ms = int((time.time() - start_time) * 1000)
 
-        # Insert request message
+        # Insert request message (redact sensitive auth headers)
         req_headers = dict(flow.request.headers) if hasattr(flow.request, "headers") and flow.request.headers else {}
         req_msg_id = insert_message(
             self.conn,
@@ -110,7 +127,7 @@ class ChatmapAddon:
             "request",
             method=flow.request.method,
             url=url,
-            headers=req_headers,
+            headers=_redact_headers(req_headers),
             body_raw=request_text,
             body_parsed=req_parsed,
             role=req_parsed.get("role"),
@@ -118,7 +135,7 @@ class ChatmapAddon:
             model=model,
         )
 
-        # Insert response message
+        # Insert response message (redact sensitive auth headers)
         resp_headers = dict(flow.response.headers) if hasattr(flow.response, "headers") and flow.response.headers else {}
         resp_msg_id = insert_message(
             self.conn,
@@ -127,7 +144,7 @@ class ChatmapAddon:
             method=flow.request.method,
             url=url,
             status_code=flow.response.status_code,
-            headers=resp_headers,
+            headers=_redact_headers(resp_headers),
             body_raw=response_text,
             body_parsed=resp_parsed,
             role=resp_parsed.get("role"),

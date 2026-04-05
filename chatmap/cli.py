@@ -324,7 +324,7 @@ def export(
     conn = _get_conn(ctx)
     try:
         result = export_multiple(
-            conn, list(conversation_ids), tag_type=tag_type
+            conn, list(conversation_ids), tag_filter=tag_type
         )
 
         if output:

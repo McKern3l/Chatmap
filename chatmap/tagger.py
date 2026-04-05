@@ -102,8 +102,10 @@ TAG_PATTERNS: dict[str, list[PatternEntry]] = {
         # Port references (store full match for context)
         (r"\bport\s+\d{1,5}\b", "port"),
         (r"\blisten(?:ing)?\s+(?:on\s+)?(?:\S+:)?\d{1,5}\b", "listen_port"),
-        # SQL objects
-        (r"\b(?:FROM|JOIN|INTO|UPDATE|TABLE|DATABASE|SCHEMA)\s+[`\"\[]?(\w+)[`\"\]]?", "sql_object"),
+        # SQL objects (require preceding SQL verb or quoting to avoid prose matches like "from two")
+        (r"(?:SELECT|INSERT|DELETE|CREATE|DROP|ALTER|GRANT)\b.*?\b(?:FROM|JOIN|INTO|UPDATE|TABLE|DATABASE|SCHEMA)\s+[`\"\[]?(\w+)[`\"\]]?", "sql_object"),
+        (r";\s*(?:FROM|JOIN|INTO|UPDATE|TABLE|DATABASE|SCHEMA)\s+[`\"\[]?(\w+)[`\"\]]?", "sql_object"),
+        (r"\b(?:FROM|JOIN|INTO|UPDATE|TABLE|DATABASE|SCHEMA)\s+[`\"\[](\w+)[`\"\]]", "sql_object"),
         # Internal hostnames (leaked infrastructure)
         (r"\b[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.(?:internal|corp|local|lan|intra|private|dev|staging|prod)\b", "internal_hostname"),
         # MAC addresses
@@ -114,8 +116,8 @@ TAG_PATTERNS: dict[str, list[PatternEntry]] = {
         (r"\b\d{3}-\d{2}-\d{4}\b", "ssn"),
         # Email
         (r"\b[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b", "email"),
-        # Phone numbers (US format)
-        (r"\b(?:\+?1[-.]?)?\(?\d{3}\)?[-.]?\d{3}[-.]?\d{4}\b", "phone"),
+        # Phone numbers (US format — require at least one separator to avoid bare 10-digit number matches)
+        (r"\b(?:\+?1[-.]?)?\(?\d{3}\)?[-).\s]\d{3}[-.]\d{4}\b", "phone"),
         # Credit card (Visa, MC, Amex, Discover — basic Luhn-length match)
         (r"\b(?:4\d{3}|5[1-5]\d{2}|3[47]\d{2}|6(?:011|5\d{2}))[- ]?\d{4}[- ]?\d{4}[- ]?\d{4}\b", "credit_card"),
     ],
@@ -153,6 +155,8 @@ class AutoTagger:
         """Scan text and return all tag matches."""
         results: list[dict] = []
         seen: set[tuple[str, int, int]] = set()
+        # Track credential spans to suppress email FPs inside connection strings
+        credential_spans: list[tuple[int, int]] = []
 
         for tag_type, patterns in self._compiled.items():
             for regex, label in patterns:
@@ -172,6 +176,13 @@ class AutoTagger:
                     if label == "url" and any(host in value for host in _SKIP_URL_HOSTS):
                         continue
 
+                    # Skip email matches that fall inside a connection_string span
+                    if label == "email" and any(
+                        cs <= match.start() and match.end() <= ce
+                        for cs, ce in credential_spans
+                    ):
+                        continue
+
                     start = max(0, match.start() - 50)
                     end = min(len(text), match.end() + 50)
 
@@ -184,5 +195,9 @@ class AutoTagger:
                             "confidence": 1.0,
                         }
                     )
+
+                    # Record connection_string spans for overlap suppression
+                    if label == "connection_string":
+                        credential_spans.append((match.start(), match.end()))
 
         return results

@@ -134,9 +134,11 @@ def export_conversation(
         msg_tags = msg.get("tags", [])
 
         lines.append(f"### Message {i} \u2014 {direction} ({role})")
-        lines.append("```")
-        lines.append(_annotate_content(content, msg_tags))
-        lines.append("```")
+        annotated = _annotate_content(content, msg_tags)
+        # Use 4-backtick fence to prevent breakout from LLM responses containing ```
+        lines.append("````")
+        lines.append(annotated)
+        lines.append("````")
         lines.append("")
 
     return "\n".join(lines)

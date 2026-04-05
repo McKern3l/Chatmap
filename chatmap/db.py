@@ -1,6 +1,7 @@
 """SQLite storage layer with FTS5 full-text search."""
 
 import json
+import os
 import sqlite3
 from pathlib import Path
 
@@ -91,10 +92,15 @@ DEFAULT_DB_PATH = DEFAULT_DB_DIR / "chatmap.db"
 
 
 def get_db(db_path: str | None = None) -> sqlite3.Connection:
-    """Open or create a database connection."""
+    """Open or create a database connection with restrictive permissions."""
     path = Path(db_path) if db_path else DEFAULT_DB_PATH
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path))
+    # Restrict DB file to owner-only (contains intercepted credentials/traffic)
+    try:
+        os.chmod(str(path), 0o600)
+    except OSError:
+        pass
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
