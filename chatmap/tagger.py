@@ -155,7 +155,10 @@ class AutoTagger:
 
     def __init__(self) -> None:
         self._compiled: dict[str, list[tuple[re.Pattern, str]]] = {}
-        for tag_type, patterns in TAG_PATTERNS.items():
+        # Priority derived from TAG_PATTERNS iteration order (0 = highest)
+        self._priority: dict[str, int] = {}
+        for idx, (tag_type, patterns) in enumerate(TAG_PATTERNS.items()):
+            self._priority[tag_type] = idx
             compiled_list = []
             for entry in patterns:
                 if len(entry) == 3:
@@ -170,8 +173,10 @@ class AutoTagger:
         """Scan text and return all tag matches."""
         results: list[dict] = []
         seen: set[tuple[str, int, int]] = set()
-        # Track credential spans to suppress email FPs inside connection strings
-        credential_spans: list[tuple[int, int]] = []
+        # Track all matched spans with their tag_type for overlap suppression.
+        # A match that falls entirely inside a span from a higher-priority
+        # (lower index) tag_type is suppressed.
+        matched_spans: list[tuple[int, int, str]] = []
 
         for tag_type, patterns in self._compiled.items():
             for regex, label in patterns:
@@ -191,10 +196,11 @@ class AutoTagger:
                     if label == "url" and any(host in value for host in _SKIP_URL_HOSTS):
                         continue
 
-                    # Skip email matches that fall inside a connection_string span
-                    if label == "email" and any(
-                        cs <= match.start() and match.end() <= ce
-                        for cs, ce in credential_spans
+                    # Suppress tags that fall entirely inside a higher-priority span
+                    if any(
+                        s <= match.start() and match.end() <= e
+                        and self._priority[st] < self._priority[tag_type]
+                        for s, e, st in matched_spans
                     ):
                         continue
 
@@ -211,8 +217,7 @@ class AutoTagger:
                         }
                     )
 
-                    # Record spans that contain @ symbols to suppress email FPs
-                    if label in ("connection_string", "url_credentials"):
-                        credential_spans.append((match.start(), match.end()))
+                    # Record this span for downstream suppression
+                    matched_spans.append((match.start(), match.end(), tag_type))
 
         return results

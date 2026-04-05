@@ -22,6 +22,11 @@ console = Console()
 BANNER = f"chatmap v{__version__} -- map the conversation, find the signal"
 
 
+def _plural(count: int, word: str) -> str:
+    """Return word with correct singular/plural form."""
+    return word if count == 1 else word + "s"
+
+
 class ChatmapGroup(click.Group):
     """Custom group that shows banner in help output."""
 
@@ -90,10 +95,14 @@ def import_cmd(ctx: click.Context, path: str, fmt: str, session: str | None) -> 
     conn = _get_conn(ctx)
     try:
         result = import_file(conn, path, fmt=fmt, session_name=session)
+        msg_count = result.get("messages", 0)
+        conv_count = result.get("conversations", 0)
+        tag_count = result.get("tags", 0)
         console.print(
             Panel(
-                f"[green]Imported {result.get('messages', 0)} messages "
-                f"in {result.get('conversations', 0)} conversations.[/green]",
+                f"[green]Imported {msg_count} {_plural(msg_count, 'message')} "
+                f"in {conv_count} {_plural(conv_count, 'conversation')} "
+                f"with {tag_count} {_plural(tag_count, 'tag')}.[/green]",
                 title="Import Complete",
             )
         )
@@ -126,6 +135,12 @@ def search(
 
         if not results:
             console.print("[yellow]No results found.[/yellow]")
+            _fts5_special = {"*", "NOT", "OR", "AND", "NEAR", "'", '"', "(", ")", "+", "-"}
+            if any(ch in query for ch in _fts5_special):
+                console.print(
+                    "[dim]Search query may contain special characters. "
+                    "Try wrapping in double quotes.[/dim]"
+                )
             return
 
         table = Table(title=f"Search: {query}", show_lines=True)
@@ -175,7 +190,7 @@ def list_cmd(ctx: click.Context, session: int | None, provider: str | None) -> N
 
         table = Table(title="Conversations", show_lines=True)
         table.add_column("ID", style="cyan", width=5)
-        table.add_column("Endpoint", ratio=2)
+        table.add_column("Endpoint", ratio=2, min_width=20)
         table.add_column("Model", style="green", width=20)
         table.add_column("Provider", style="magenta", width=12)
         table.add_column("Msgs", justify="right", width=5)
@@ -217,7 +232,7 @@ def show(ctx: click.Context, conversation_id: int, raw: bool) -> None:
 
         console.print(
             f"\n[bold]Conversation {conversation_id}[/bold] "
-            f"-- {len(messages)} message(s)\n"
+            f"-- {len(messages)} {_plural(len(messages), 'message')}\n"
         )
 
         for msg in messages:
@@ -285,7 +300,7 @@ def tags(ctx: click.Context, tag_type: str | None, conversation: int | None) -> 
 
         table = Table(title="Tags", show_lines=True)
         table.add_column("Type", style="bold red", width=12)
-        table.add_column("Value", style="yellow", ratio=2)
+        table.add_column("Value", style="yellow", ratio=2, overflow="fold")
         table.add_column("Pattern", style="dim", width=20)
         table.add_column("Conv", style="cyan", width=5)
         table.add_column("Provider", style="magenta", width=12)
