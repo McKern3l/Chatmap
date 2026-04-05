@@ -134,6 +134,16 @@ _SKIP_URL_HOSTS = frozenset({
     "api.mistral.ai", "api.cohere.ai",
 })
 
+# Redact inline credentials from URLs and connection strings
+_CRED_URL_RE = re.compile(r"(://[^:]+:)[^@]+(@)")
+
+
+def _redact_tag_value(label: str, value: str) -> str:
+    """Redact secrets from tag values that embed credentials."""
+    if label in ("url_credentials", "connection_string"):
+        return _CRED_URL_RE.sub(r"\1[REDACTED]\2", value)
+    return value
+
 
 class AutoTagger:
     """Scans text content for security-relevant patterns."""
@@ -189,7 +199,7 @@ class AutoTagger:
                     results.append(
                         {
                             "tag_type": tag_type,
-                            "tag_value": value,
+                            "tag_value": _redact_tag_value(label, value),
                             "pattern": label,
                             "context": text[start:end],
                             "confidence": 1.0,
