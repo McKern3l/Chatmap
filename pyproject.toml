@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chatmap"
-version = "0.1.0"
+version = "0.2.0"
 description = "AI red team conversation mapper. Capture, index, and search LLM interactions during security assessments."
 readme = "README.md"
 license = "MIT"

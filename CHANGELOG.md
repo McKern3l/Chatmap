@@ -2,6 +2,26 @@
 
 All notable changes to Chatmap will be documented in this file.
 
+## [0.2.0] - 2026-04-05
+
+Security hardening and tagger precision from hivemind audit + dogfood session.
+
+### Added
+
+- Header redaction — `Authorization`, `x-api-key`, and other auth headers are replaced with `[REDACTED]` before database storage
+- Restrictive file permissions — database directory `0700`, database file `0600`
+- Credential redaction in tag values — passwords in `connection_string` and `url_credentials` tags are stripped, preserving scheme/user/host/port context
+- Overlap suppression — email tags inside connection strings and URL credentials are suppressed to prevent false positives
+- Dogfood test dataset (`tests/sample_dogfood.jsonl`) — 32 messages across all provider types
+
+### Fixed
+
+- `export --tag-type` crash (wrong kwarg name passed to `export_multiple`)
+- Markdown code fence breakout — exporter now uses 4-backtick fences to prevent LLM responses containing ``` from injecting into reports
+- `sql_object` false positives — regex now requires preceding SQL verb or quoting context
+- `phone` false positives — regex now requires separators (dashes, dots, parens) to reject bare 10-digit numbers
+- `email` false positives inside connection strings and URL credentials
+
 ## [0.1.0] - 2026-04-04
 
 Initial release.
