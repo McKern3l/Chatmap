@@ -16,7 +16,7 @@ AI red team conversation mapper
 
 Chatmap is a transparent HTTP proxy and analysis toolkit for capturing, indexing, and searching LLM interactions during security assessments. It intercepts API traffic to OpenAI, Anthropic, Ollama, and MCP endpoints, auto-detects sensitive data (credentials, file paths, errors, network breadcrumbs), and stores everything in a searchable SQLite database with full-text search. When the assessment is done, export markdown evidence blocks for your report.
 
-55 detection patterns across 5 tag categories. 242 tests. Zero external database dependencies.
+55 built-in detection patterns across 5 tag categories, extensible via YAML. 323 tests. Zero external database dependencies.
 
 ## Installation
 
@@ -59,14 +59,15 @@ That's it. No config files, no external databases. SQLite + FTS5 handles everyth
 
 | Command | Description |
 |---------|-------------|
-| `proxy` | Start mitmproxy intercepting LLM API traffic (configurable host/port/session) |
+| `proxy` | Start mitmproxy intercepting LLM API traffic (`--max-db-size` for capture limits) |
 | `import` | Load conversation logs from JSONL, JSON, or ChatGPT export files |
 | `search` | Full-text search across all captured messages (with tag/provider filters) |
 | `list` | Show all captured conversations with metadata |
 | `show` | Display a single conversation with messages and detected tags |
 | `tags` | List all auto-detected sensitive patterns (filterable by type) |
-| `export` | Generate markdown evidence blocks for assessment reports |
-| `stats` | Summary dashboard: sessions, conversations, messages, tag breakdown |
+| `export` | Export evidence as markdown, JSON, or CSV (`-f json\|csv\|markdown`) |
+| `diff` | Compare tag profiles across two capture sessions |
+| `stats` | Summary dashboard with database size and tag breakdown |
 
 ## Supported Providers
 
@@ -147,13 +148,16 @@ sessions ──┐
 python3 -m pytest tests/ -v
 ```
 
-242 tests across 8 modules. Tests use real SQLite databases via `tmp_path` (no DB mocking). Mitmproxy flows are mocked. Sample API payloads in `tests/conftest.py`.
+323 tests across 8 modules. Tests use real SQLite databases via `tmp_path` (no DB mocking). Mitmproxy flows are mocked. Sample API payloads in `tests/conftest.py`.
 
 ## Examples
 
 ```bash
 # Start proxy on custom port with named session
 chatmap proxy --host 0.0.0.0 --port 9090 --session "engagement-alpha"
+
+# Start proxy with DB size limit (warns at 500MB)
+chatmap proxy --port 8888 --session "big-target" --max-db-size 500
 
 # Search for leaked AWS keys
 chatmap search "AKIA" --tag-type credential
@@ -164,15 +168,38 @@ chatmap list --provider anthropic
 # Show conversation 42 with all messages and tag annotations
 chatmap show 42
 
-# Export evidence for specific conversations
+# Export evidence as markdown, JSON, or CSV
 chatmap export 42 55 67 --tag-type credential -o evidence.md
+chatmap export 42 -f json -o findings.json
+chatmap export 42 -f csv -o findings.csv
 
-# Import a ChatGPT export
-chatmap import ~/Downloads/chatgpt-export.json --session "chatgpt-review"
+# Compare two sessions
+chatmap diff 1 2
 
-# View assessment stats
+# Import with custom detection patterns
+chatmap import ~/Downloads/chatgpt-export.json --session "review" --patterns my-patterns.yaml
+
+# View assessment stats (includes DB size)
 chatmap stats
 ```
+
+## Custom Patterns
+
+Add your own detection patterns via YAML:
+
+```yaml
+# ~/.chatmap/patterns.yaml (auto-loaded) or pass via --patterns flag
+patterns:
+  credential:
+    - pattern: "MYCOMPANY_KEY_[A-Z0-9]{32}"
+      label: "mycompany_api_key"
+      case_sensitive: true
+  breadcrumb:
+    - pattern: "internal-[a-z]+-\\d+\\.mycompany\\.com"
+      label: "internal_host"
+```
+
+Install PyYAML for custom pattern support: `pip install chatmap[custom]`
 
 ## Disclaimer
 
