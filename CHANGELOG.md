@@ -2,6 +2,28 @@
 
 All notable changes to Chatmap will be documented in this file.
 
+## [0.8.0] - 2026-04-05
+
+Harden: security re-audit, polish fixes, performance baseline, README overhaul.
+
+### Security Re-Audit (Ashina)
+Full audit of v0.3.0-v0.7.0 code. 0 CRITICAL, 0 HIGH, 3 MEDIUM, 4 LOW, 3 INFO.
+- Confirmed: parameterized SQL everywhere, yaml.safe_load consistent, no shell=True/eval/exec
+- Confirmed: header redaction, credential redaction, DB permissions all working
+- Key findings: custom regex ReDoS risk (MEDIUM), FTS5 query exposure (MEDIUM), YAML injection in fallback config writer (LOW)
+
+### Fixed
+- **Tags display dedup** — `chatmap tags` now groups identical values with count instead of repeating (Forge)
+- **CSV --no-content flag** — `chatmap export -f csv --no-content` omits message content column for lightweight tag-only exports (Forge)
+- **url_credentials regex** — tightened to prevent matching across newlines and markdown boundaries, host capped at 200 chars (Forge)
+- **Export file permissions** — exported evidence files now created with 0600 permissions, matching the database permission model (Ashina finding #9)
+
+### Added
+- **Performance tests** — 10K message benchmark for search/tags/stats/export, marked `@pytest.mark.slow`, all under 5 seconds (Forge)
+- **.mcp.json.example** — drop-in Claude Code integration config (Forge)
+- **README overhaul** — 18 commands documented, new sections for correlation, timeline, threading, suppression, MCP, CA setup, session management (Loreth)
+- 20 new tests (497 → 517)
+
 ## [0.7.0] - 2026-04-05
 
 Operate: conversation threading, tag suppression, provider stats, bulk export, proxy CA management.

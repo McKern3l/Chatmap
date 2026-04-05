@@ -265,6 +265,43 @@ class TestExportCSV:
         assert len(rows) == 1  # header only
 
 
+class TestExportCSVNoContent:
+    """Tests for CSV export with no_content flag."""
+
+    def test_csv_no_content_omits_column(self, populated_db):
+        result = export_csv(populated_db, [1], no_content=True)
+        reader = csv.reader(io.StringIO(result))
+        rows = list(reader)
+        header = rows[0]
+        assert "content" not in header
+        assert "conversation_id" in header
+        assert "tag_type" in header
+
+    def test_csv_no_content_fewer_columns(self, populated_db):
+        result_with = export_csv(populated_db, [1])
+        result_without = export_csv(populated_db, [1], no_content=True)
+        reader_with = csv.reader(io.StringIO(result_with))
+        reader_without = csv.reader(io.StringIO(result_without))
+        header_with = next(reader_with)
+        header_without = next(reader_without)
+        assert len(header_without) == len(header_with) - 1
+
+    def test_csv_no_content_data_rows_correct(self, populated_db):
+        result = export_csv(populated_db, [2], no_content=True)
+        reader = csv.reader(io.StringIO(result))
+        rows = list(reader)
+        header = rows[0]
+        # Each row should have the same number of columns as header
+        for row in rows[1:]:
+            assert len(row) == len(header)
+
+    def test_csv_default_has_content(self, populated_db):
+        result = export_csv(populated_db, [1])
+        reader = csv.reader(io.StringIO(result))
+        header = next(reader)
+        assert "content" in header
+
+
 class TestExportSession:
     """Tests for export_session (bulk session export)."""
 

@@ -1,5 +1,7 @@
 """Click CLI for chatmap -- AI red team conversation mapper."""
 
+import os
+
 import click
 from rich.console import Console
 from rich.panel import Panel
@@ -398,7 +400,7 @@ def show(ctx: click.Context, conversation_id: int, raw: bool) -> None:
 @click.option("--conversation", "-c", type=int, default=None, help="Filter by conversation ID.")
 @click.pass_context
 def tags(ctx: click.Context, tag_type: str | None, conversation: int | None) -> None:
-    """List all detected tags."""
+    """List all detected tags (grouped by value)."""
     conn = _get_conn(ctx)
     try:
         tag_list = get_tags(conn, tag_type=tag_type, conversation_id=conversation)
@@ -407,20 +409,36 @@ def tags(ctx: click.Context, tag_type: str | None, conversation: int | None) -> 
             console.print("[yellow]No tags found.[/yellow]")
             return
 
-        table = Table(title="Tags", show_lines=True)
-        table.add_column("Type", style="bold red", width=12)
-        table.add_column("Value", style="yellow", ratio=2, overflow="fold")
-        table.add_column("Pattern", style="dim", width=20)
-        table.add_column("Conv", style="cyan", width=5)
-        table.add_column("Provider", style="magenta", width=12)
+        # Group tags by value for dedup display
+        from collections import OrderedDict
 
+        groups: OrderedDict[str, dict] = OrderedDict()
         for t in tag_list:
+            value = t.get("tag_value", "")
+            if value not in groups:
+                groups[value] = {
+                    "tag_type": t.get("tag_type", ""),
+                    "pattern": t.get("pattern", "") or "",
+                    "count": 0,
+                    "conv_ids": set(),
+                }
+            groups[value]["count"] += 1
+            groups[value]["conv_ids"].add(str(t.get("conversation_id", "")))
+
+        table = Table(title="Tags", show_lines=True)
+        table.add_column("Value", style="yellow", ratio=2, overflow="fold")
+        table.add_column("Type", style="bold red", width=12)
+        table.add_column("Pattern", style="dim", width=20)
+        table.add_column("Count", justify="right", style="cyan", width=6)
+        table.add_column("Conversations", style="magenta", width=20)
+
+        for value, info in groups.items():
             table.add_row(
-                t.get("tag_type", ""),
-                t.get("tag_value", ""),
-                t.get("pattern", "") or "",
-                str(t.get("conversation_id", "")),
-                t.get("provider", ""),
+                value,
+                info["tag_type"],
+                info["pattern"],
+                str(info["count"]),
+                ", ".join(sorted(info["conv_ids"])),
             )
 
         console.print(table)
@@ -444,6 +462,7 @@ def tags(ctx: click.Context, tag_type: str | None, conversation: int | None) -> 
     default="markdown",
     help="Export format (default: markdown).",
 )
+@click.option("--no-content", is_flag=True, help="Omit message content column (CSV only).")
 @click.pass_context
 def export(
     ctx: click.Context,
@@ -452,6 +471,7 @@ def export(
     tag_type: str | None,
     session: int | None,
     fmt: str,
+    no_content: bool,
 ) -> None:
     """Export evidence blocks for given conversations."""
     from chatmap.exporter import export_csv, export_json, export_multiple, export_session  # lazy import
@@ -459,12 +479,12 @@ def export(
     conn = _get_conn(ctx)
     try:
         if session is not None:
-            result = export_session(conn, session, tag_filter=tag_type, fmt=fmt)
+            result = export_session(conn, session, tag_filter=tag_type, fmt=fmt, no_content=no_content)
         elif conversation_ids:
             if fmt == "json":
                 result = export_json(conn, list(conversation_ids), tag_filter=tag_type)
             elif fmt == "csv":
-                result = export_csv(conn, list(conversation_ids), tag_filter=tag_type)
+                result = export_csv(conn, list(conversation_ids), tag_filter=tag_type, no_content=no_content)
             else:
                 result = export_multiple(
                     conn, list(conversation_ids), tag_filter=tag_type
@@ -474,7 +494,8 @@ def export(
             return
 
         if output:
-            with open(output, "w") as f:
+            fd = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
                 f.write(result)
             console.print(f"[green]Exported to {output}[/green]")
         else:

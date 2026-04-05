@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chatmap"
-version = "0.7.0"
+version = "0.8.0"
 description = "AI red team conversation mapper. Capture, index, and search LLM interactions during security assessments."
 readme = "README.md"
 license = "MIT"
@@ -42,3 +42,6 @@ include = ["chatmap*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "slow: marks tests as slow (deselect with '-m \"not slow\"')",
+]

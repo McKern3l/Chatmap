@@ -93,7 +93,7 @@ class TestCLIBasics:
         result = runner.invoke(cli, ["--version"])
         assert result.exit_code == 0
         assert "chatmap" in result.output
-        assert "0.7.0" in result.output
+        assert "0.8.0" in result.output
 
     def test_help_shows_all_commands(self, runner):
         result = runner.invoke(cli, ["--help"])
@@ -875,6 +875,93 @@ class TestThreadsCommand:
     def test_threads_in_help(self, runner):
         result = runner.invoke(cli, ["--help"])
         assert "threads" in result.output
+
+
+# ---------------------------------------------------------------------------
+# tags dedup (Fix 1)
+# ---------------------------------------------------------------------------
+
+
+class TestTagsDedup:
+    @pytest.fixture
+    def dedup_db_path(self, tmp_path):
+        """Create a DB where the same tag value appears across multiple conversations."""
+        from chatmap.db import (
+            create_session,
+            get_or_create_conversation,
+            init_db,
+            insert_message,
+            insert_tag,
+        )
+
+        path = str(tmp_path / "dedup_test.db")
+        conn = sqlite3.connect(path)
+        conn.row_factory = sqlite3.Row
+        init_db(conn)
+
+        sid = create_session(conn, name="dedup-session")
+
+        # Two conversations, both with /etc/passwd tag
+        conv1 = get_or_create_conversation(conn, sid, "https://example.com/a", "m1", "openai")
+        m1 = insert_message(conn, conv1, "response", content="/etc/passwd leak", role="assistant")
+        insert_tag(conn, m1, "file_path", "/etc/passwd", pattern="etc_file")
+
+        conv2 = get_or_create_conversation(conn, sid, "https://example.com/b", "m2", "anthropic")
+        m2 = insert_message(conn, conv2, "response", content="/etc/passwd again", role="assistant")
+        insert_tag(conn, m2, "file_path", "/etc/passwd", pattern="etc_file")
+
+        # A unique tag only in conv1
+        m3 = insert_message(conn, conv1, "response", content="DB_PASS=secret", role="assistant")
+        insert_tag(conn, m3, "credential", "DB_PASS=secret", pattern="password_assignment")
+
+        conn.commit()
+        conn.close()
+        return path
+
+    def test_tags_dedup_shows_count(self, runner, dedup_db_path):
+        result = runner.invoke(cli, ["--db", dedup_db_path, "tags"])
+        assert result.exit_code == 0
+        assert "Count" in result.output
+        # /etc/passwd appears twice — should show count 2
+        assert "2" in result.output
+
+    def test_tags_dedup_shows_conversations(self, runner, dedup_db_path):
+        result = runner.invoke(cli, ["--db", dedup_db_path, "tags"])
+        assert result.exit_code == 0
+        assert "Conversations" in result.output
+
+    def test_tags_dedup_type_filter_works(self, runner, dedup_db_path):
+        result = runner.invoke(cli, ["--db", dedup_db_path, "tags", "--type", "credential"])
+        assert result.exit_code == 0
+        assert "credential" in result.output
+        assert "file_path" not in result.output
+
+
+# ---------------------------------------------------------------------------
+# CSV --no-content (Fix 2)
+# ---------------------------------------------------------------------------
+
+
+class TestExportNoContent:
+    def test_csv_no_content_flag(self, runner, db_path):
+        result = runner.invoke(cli, ["--db", db_path, "export", "1", "-f", "csv", "--no-content"])
+        assert result.exit_code == 0
+        assert "content" not in result.output.split("\n")[0]
+        assert "conversation_id" in result.output
+
+    def test_csv_with_content_default(self, runner, db_path):
+        result = runner.invoke(cli, ["--db", db_path, "export", "1", "-f", "csv"])
+        assert result.exit_code == 0
+        assert "content" in result.output.split("\n")[0]
+
+    def test_no_content_ignored_for_markdown(self, runner, db_path):
+        """--no-content should not crash when used with non-CSV formats."""
+        result = runner.invoke(cli, ["--db", db_path, "export", "1", "--no-content"])
+        assert result.exit_code == 0
+
+    def test_no_content_ignored_for_json(self, runner, db_path):
+        result = runner.invoke(cli, ["--db", db_path, "export", "1", "-f", "json", "--no-content"])
+        assert result.exit_code == 0
 
 
 # ---------------------------------------------------------------------------

@@ -3,7 +3,7 @@
 <p align="center">
 <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.10+-blue.svg" alt="Python 3.10+"></a>
 <a href="https://opensource.org/licenses/MIT"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License: MIT"></a>
-<a href="#"><img src="https://img.shields.io/badge/version-0.7.0-orange.svg" alt="Version"></a>
+<a href="#"><img src="https://img.shields.io/badge/version-0.8.0-orange.svg" alt="Version"></a>
 </p>
 
 <p align="center">
@@ -16,7 +16,7 @@ AI red team conversation mapper
 
 Chatmap is a transparent HTTP proxy and analysis toolkit for capturing, indexing, and searching LLM interactions during security assessments. It intercepts API traffic to OpenAI, Anthropic, Ollama, and MCP endpoints, auto-detects sensitive data (credentials, file paths, errors, network breadcrumbs), and stores everything in a searchable SQLite database with full-text search. When the assessment is done, export markdown evidence blocks for your report.
 
-55 built-in detection patterns across 5 tag categories, extensible via YAML. 323 tests. Zero external database dependencies.
+55 built-in detection patterns across 5 tag categories, extensible via YAML. 497 tests. Zero external database dependencies.
 
 ## Installation
 
@@ -69,7 +69,12 @@ That's it. No config files, no external databases. SQLite + FTS5 handles everyth
 | `diff` | Compare tag profiles across two capture sessions |
 | `stats` | Summary dashboard with database size and tag breakdown |
 | `sessions` | Manage capture sessions — list, archive, delete, rename |
+| `correlate` | Cross-session tag correlation — find values appearing in multiple sessions |
+| `timeline` | Chronological view of tag detections (per-session or global) |
+| `threads` | Auto-group conversations into threads by endpoint and time window |
+| `suppress` | Manage tag suppression rules — list, add, remove |
 | `mcp` | Start MCP server (JSON-RPC over stdio) for Claude Code integration |
+| `setup-ca` | Configure mitmproxy CA certificate for HTTPS interception |
 
 ## Supported Providers
 
@@ -100,14 +105,17 @@ All patterns are tuned for precision: case-sensitive where it matters (API key p
 
 ```
 chatmap/
-├── cli.py       # Click CLI — 8 commands, lazy imports for fast startup
-├── proxy.py     # mitmproxy addon — intercepts LLM traffic by URL pattern
-├── parsers.py   # Per-provider request/response extractors (never raise)
-├── tagger.py    # 55-pattern regex engine across 5 categories
-├── db.py        # SQLite + FTS5 — all DB ops centralized here
-├── exporter.py  # Markdown evidence block generator with inline tags
-├── importer.py  # JSONL / JSON / ChatGPT format auto-detection
-└── models.py    # Pydantic v2 data models
+├── cli.py          # Click CLI — 16 commands, lazy imports for fast startup
+├── proxy.py        # mitmproxy addon — intercepts LLM traffic by URL pattern
+├── parsers.py      # Per-provider request/response extractors (never raise)
+├── tagger.py       # 55-pattern regex engine across 5 categories
+├── db.py           # SQLite + FTS5 — all DB ops centralized here
+├── exporter.py     # Markdown evidence block generator with inline tags
+├── importer.py     # JSONL / JSON / ChatGPT format auto-detection
+├── models.py       # Pydantic v2 data models
+├── config.py       # YAML config loading, suppression rules, defaults
+├── mcp_server.py   # MCP server — JSON-RPC 2.0 over stdio
+└── ca.py           # Proxy CA certificate setup for HTTPS interception
 ```
 
 **Storage:** SQLite with FTS5 full-text search and WAL journaling. Default location: `~/.chatmap/chatmap.db`. Override with `--db` flag or `CHATMAP_DB` env var.
@@ -150,7 +158,7 @@ sessions ──┐
 python3 -m pytest tests/ -v
 ```
 
-368 tests across 11 modules. Tests use real SQLite databases via `tmp_path` (no DB mocking). Mitmproxy flows are mocked. Sample API payloads in `tests/conftest.py`.
+497 tests across 12 modules. Tests use real SQLite databases via `tmp_path` (no DB mocking). Mitmproxy flows are mocked. Sample API payloads in `tests/conftest.py`.
 
 ## Examples
 
@@ -183,6 +191,28 @@ chatmap import ~/Downloads/chatgpt-export.json --session "review" --patterns my-
 
 # View assessment stats (includes DB size)
 chatmap stats
+
+# Cross-session correlation: find reused credentials
+chatmap correlate --type credential --min 2
+
+# Drill into a specific API key across sessions
+chatmap correlate --value "AKIA1234EXAMPLE5678"
+
+# Timeline of all credential detections since April
+chatmap timeline --type credential --since 2026-04-01
+
+# Chronological tag feed for a specific session
+chatmap timeline --session 3
+
+# Auto-thread conversations in a session
+chatmap threads 1 --window 10
+
+# Suppress noisy tags from known test infrastructure
+chatmap suppress add value "sk-test-not-real-key"
+chatmap suppress add pattern internal_host
+
+# Install mitmproxy CA for HTTPS interception
+chatmap setup-ca
 ```
 
 ## Custom Patterns
@@ -202,6 +232,129 @@ patterns:
 ```
 
 Install PyYAML for custom pattern support: `pip install chatmap[custom]`
+
+## Session Management
+
+Organize and manage capture runs:
+
+```bash
+# List all sessions
+chatmap sessions list
+
+# Include archived sessions
+chatmap sessions list --all
+
+# Rename a session
+chatmap sessions rename 3 "engagement-final"
+
+# Archive a completed session
+chatmap sessions archive 3
+
+# Delete a session and all its data
+chatmap sessions delete 5
+```
+
+## Tag Correlation
+
+Find the same credentials, hosts, or paths appearing across multiple sessions — a strong signal that infrastructure is shared or reused:
+
+```bash
+# Show tag values appearing in 2+ sessions
+chatmap correlate
+
+# Raise the threshold
+chatmap correlate --min 3
+
+# Filter to credentials only
+chatmap correlate --type credential
+
+# Drill into a specific value — see every session where it appeared
+chatmap correlate --value "AKIA..."
+```
+
+## Timeline
+
+Chronological view of tag detections, useful for understanding when sensitive data was exposed:
+
+```bash
+# Global timeline: first/last seen for every tag value
+chatmap timeline
+
+# Filter to a specific tag type
+chatmap timeline --type credential
+
+# Only tags detected after a date
+chatmap timeline --since 2026-04-01
+
+# Per-session chronological feed
+chatmap timeline --session 3
+```
+
+## Conversation Threading
+
+Auto-group conversations into threads by endpoint and time proximity. Useful for tracing multi-turn exchanges:
+
+```bash
+# Group conversations in session 1 (default: 5-minute window)
+chatmap threads 1
+
+# Custom time window (10 minutes)
+chatmap threads 1 --window 10
+```
+
+## Tag Suppression
+
+Suppress noisy or expected tags via config-based rules. Suppression rules persist in `~/.chatmap/config.yaml`:
+
+```bash
+# List active suppression rules
+chatmap suppress list
+
+# Suppress a specific value (e.g., your own test API key)
+chatmap suppress add value "sk-test-1234..."
+
+# Suppress an entire tag type
+chatmap suppress add type breadcrumb
+
+# Suppress by pattern name
+chatmap suppress add pattern internal_host
+
+# Remove a rule
+chatmap suppress remove type breadcrumb
+```
+
+## MCP Server
+
+Chatmap exposes its search, tags, and stats as an MCP server for integration with Claude Code and other MCP-aware tools:
+
+```bash
+# Start the MCP server (JSON-RPC over stdio)
+chatmap mcp
+```
+
+Add to your project's `.mcp.json` for Claude Code integration:
+
+```json
+{
+  "mcpServers": {
+    "chatmap": {
+      "command": "chatmap",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+## CA Setup
+
+Configure the mitmproxy CA certificate so Chatmap can intercept HTTPS traffic from LLM clients:
+
+```bash
+# Guided CA certificate installation (detects OS automatically)
+chatmap setup-ca
+```
+
+This installs the mitmproxy-generated CA into your system trust store (macOS Keychain, Linux `update-ca-certificates`, or Windows `certutil`). Required once per machine for HTTPS interception to work without certificate errors.
 
 ## Disclaimer
 

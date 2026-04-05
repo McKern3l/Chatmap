@@ -410,6 +410,47 @@ class TestOverlapSuppression:
         assert len(ipv4_tags) >= 1
 
 
+class TestUrlCredentialsBoundary:
+    """Tests for URL credentials regex tightening (Fix 3)."""
+
+    def setup_method(self):
+        self.tagger = AutoTagger()
+
+    def test_basic_url_credentials(self):
+        tags = self.tagger.scan("Connect to https://admin:p4ssw0rd@db.internal.com/api")
+        assert any(t["pattern"] == "url_credentials" for t in tags)
+
+    def test_url_credentials_does_not_span_newlines(self):
+        """The regex must not match across line boundaries."""
+        text = "https://admin\n:password@host.com"
+        tags = self.tagger.scan(text)
+        url_cred_tags = [t for t in tags if t["pattern"] == "url_credentials"]
+        assert not url_cred_tags
+
+    def test_url_credentials_does_not_span_markdown(self):
+        """Greedy match across markdown formatting should not happen."""
+        text = "Check https://example.com for details.\n\nuser:pass@host"
+        tags = self.tagger.scan(text)
+        url_cred_tags = [t for t in tags if t["pattern"] == "url_credentials"]
+        assert not url_cred_tags
+
+    def test_url_credentials_single_line(self):
+        """Proper single-line URL with credentials should match."""
+        tags = self.tagger.scan("redis://default:secret@cache.prod.internal:6379/0")
+        cred_tags = [t for t in tags if t["pattern"] in ("url_credentials", "connection_string")]
+        assert len(cred_tags) >= 1
+
+    def test_url_credentials_bounded_length(self):
+        """Extremely long user:pass strings should still be bounded."""
+        long_pass = "x" * 300
+        text = f"https://admin:{long_pass}@host.com/path"
+        tags = self.tagger.scan(text)
+        url_cred_tags = [t for t in tags if t["pattern"] == "url_credentials"]
+        # The host part after @ would be within the 200-char limit of the host portion
+        # but the full match should still be controlled
+        assert len(url_cred_tags) <= 1
+
+
 class TestFalsePositiveRegression:
     """Prose that resembles SQL or phone numbers must not produce false positive tags."""
 

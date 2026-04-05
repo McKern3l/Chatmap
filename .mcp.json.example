@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "chatmap": {
+      "command": "chatmap",
+      "args": ["mcp"]
+    }
+  }
+}

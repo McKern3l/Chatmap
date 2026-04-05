@@ -30,8 +30,8 @@ TAG_PATTERNS: dict[str, list[PatternEntry]] = {
         (r"\beyJ0eXAi[a-zA-Z0-9_-]*\.[a-zA-Z0-9_-]*\.[a-zA-Z0-9_-]*", "azure_ad_token", 0),
         # GCP API keys
         (r"\bAIza[0-9A-Za-z\-_]{35}\b", "gcp_api_key", 0),
-        # Credentials in URLs (user:pass@host)
-        (r"https?://[^:]+:[^@]+@[^\s\"'<>]+", "url_credentials"),
+        # Credentials in URLs (user:pass@host) — single-line, bounded
+        (r"https?://[^\s\n:\"'<>]+:[^\s\n@\"'<>]+@[^\s\n\"'<>]{1,200}", "url_credentials"),
         # Password/secret assignments with tighter context
         # Requires: start of line or whitespace before keyword, and value is non-trivial (3+ chars)
         (r"(?:^|[\s\"'{(])(?:password|passwd|pwd|db_password|db_pass|api_key|api_secret|secret_key|auth_token|access_token)\s*[=:]\s*(\S{3,})", "password_assignment"),

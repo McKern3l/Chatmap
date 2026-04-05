@@ -238,6 +238,7 @@ def export_csv(
     conn: sqlite3.Connection,
     conversation_ids: list[int],
     tag_filter: str | None = None,
+    no_content: bool = False,
 ) -> str:
     """Export conversations as a CSV string.
 
@@ -248,16 +249,19 @@ def export_csv(
         conn: Database connection.
         conversation_ids: List of conversation IDs to export.
         tag_filter: If set, only include messages that have tags of this type.
+        no_content: If True, omit the content column from CSV output.
 
     Returns:
         CSV string.
     """
     output = io.StringIO()
     writer = csv.writer(output)
-    writer.writerow([
-        "conversation_id", "message_id", "direction", "role", "content",
-        "tag_type", "tag_value", "pattern", "confidence",
-    ])
+
+    header = ["conversation_id", "message_id", "direction", "role"]
+    if not no_content:
+        header.append("content")
+    header.extend(["tag_type", "tag_value", "pattern", "confidence"])
+    writer.writerow(header)
 
     for cid in conversation_ids:
         messages = get_conversation_messages(conn, cid)
@@ -273,28 +277,20 @@ def export_csv(
             if tag_filter:
                 tags = [t for t in tags if t["tag_type"] == tag_filter]
 
+            base = [cid, msg.get("id"), msg.get("direction"), msg.get("role")]
+            if not no_content:
+                base.append(msg.get("content"))
+
             if tags:
                 for t in tags:
-                    writer.writerow([
-                        cid,
-                        msg.get("id"),
-                        msg.get("direction"),
-                        msg.get("role"),
-                        msg.get("content"),
+                    writer.writerow(base + [
                         t.get("tag_type"),
                         t.get("tag_value"),
                         t.get("pattern"),
                         t.get("confidence"),
                     ])
             else:
-                writer.writerow([
-                    cid,
-                    msg.get("id"),
-                    msg.get("direction"),
-                    msg.get("role"),
-                    msg.get("content"),
-                    "", "", "", "",
-                ])
+                writer.writerow(base + ["", "", "", ""])
 
     return output.getvalue()
 
@@ -304,6 +300,7 @@ def export_session(
     session_id: int,
     tag_filter: str | None = None,
     fmt: str = "markdown",
+    no_content: bool = False,
 ) -> str:
     """Export ALL conversations in a session.
 
@@ -312,6 +309,7 @@ def export_session(
         session_id: Session ID to export.
         tag_filter: If set, only include messages with tags of this type.
         fmt: Export format — "markdown", "json", or "csv".
+        no_content: If True, omit content column from CSV output.
 
     Returns:
         Formatted string in the requested format.
@@ -325,10 +323,11 @@ def export_session(
         elif fmt == "csv":
             output = io.StringIO()
             writer = csv.writer(output)
-            writer.writerow([
-                "conversation_id", "message_id", "direction", "role", "content",
-                "tag_type", "tag_value", "pattern", "confidence",
-            ])
+            header = ["conversation_id", "message_id", "direction", "role"]
+            if not no_content:
+                header.append("content")
+            header.extend(["tag_type", "tag_value", "pattern", "confidence"])
+            writer.writerow(header)
             return output.getvalue()
         else:
             return ""
@@ -336,6 +335,6 @@ def export_session(
     if fmt == "json":
         return export_json(conn, conversation_ids, tag_filter=tag_filter)
     elif fmt == "csv":
-        return export_csv(conn, conversation_ids, tag_filter=tag_filter)
+        return export_csv(conn, conversation_ids, tag_filter=tag_filter, no_content=no_content)
     else:
         return export_multiple(conn, conversation_ids, tag_filter=tag_filter)
