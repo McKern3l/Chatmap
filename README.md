@@ -16,7 +16,7 @@ AI red team conversation mapper
 
 Chatmap is a transparent HTTP proxy and analysis toolkit for capturing, indexing, and searching LLM interactions during security assessments. It intercepts API traffic to OpenAI, Anthropic, Ollama, and MCP endpoints, auto-detects sensitive data (credentials, file paths, errors, network breadcrumbs), and stores everything in a searchable SQLite database with full-text search. When the assessment is done, export markdown evidence blocks for your report.
 
-55 built-in detection patterns across 5 tag categories, extensible via YAML. 497 tests. Zero external database dependencies.
+55 built-in detection patterns across 5 tag categories, extensible via YAML. 517 tests. Zero external database dependencies.
 
 ## Installation
 
@@ -43,11 +43,14 @@ chatmap proxy --port 8888 --session "pentest-2026-04-05"
 chatmap search "api_key" --tag-type credential
 ```
 
-Or import existing conversation logs:
+Or import existing conversation logs — including Claude Code sessions:
 
 ```bash
 # Import JSONL, JSON, or ChatGPT exports
 chatmap import ~/Downloads/conversations.jsonl --session "external"
+
+# Import a Claude Code conversation directly
+chatmap import ~/.claude/projects/-Users-me/abc123.jsonl --session "cc-session"
 
 # See what got tagged
 chatmap tags --type credential
@@ -60,14 +63,14 @@ That's it. No config files, no external databases. SQLite + FTS5 handles everyth
 | Command | Description |
 |---------|-------------|
 | `proxy` | Start mitmproxy intercepting LLM API traffic (`--max-db-size` for capture limits) |
-| `import` | Load conversation logs from JSONL, JSON, or ChatGPT export files |
+| `import` | Load conversation logs from JSONL, JSON, ChatGPT exports, or Claude Code sessions |
 | `search` | Full-text search across all captured messages (with tag/provider filters) |
 | `list` | Show all captured conversations with metadata |
 | `show` | Display a single conversation with messages and detected tags |
 | `tags` | List all auto-detected sensitive patterns (filterable by type) |
-| `export` | Export evidence as markdown, JSON, or CSV (`-f json\|csv\|markdown`) |
+| `export` | Export evidence as markdown, JSON, or CSV (`-f json\|csv\|markdown`, `--session` for bulk, `--no-content` for lightweight CSV) |
 | `diff` | Compare tag profiles across two capture sessions |
-| `stats` | Summary dashboard with database size and tag breakdown |
+| `stats` | Summary dashboard with database size, tag breakdown, and provider token usage (`--session` for per-session) |
 | `sessions` | Manage capture sessions — list, archive, delete, rename |
 | `correlate` | Cross-session tag correlation — find values appearing in multiple sessions |
 | `timeline` | Chronological view of tag detections (per-session or global) |
@@ -105,7 +108,7 @@ All patterns are tuned for precision: case-sensitive where it matters (API key p
 
 ```
 chatmap/
-├── cli.py          # Click CLI — 16 commands, lazy imports for fast startup
+├── cli.py          # Click CLI — 18 commands, lazy imports for fast startup
 ├── proxy.py        # mitmproxy addon — intercepts LLM traffic by URL pattern
 ├── parsers.py      # Per-provider request/response extractors (never raise)
 ├── tagger.py       # 55-pattern regex engine across 5 categories
@@ -158,7 +161,7 @@ sessions ──┐
 python3 -m pytest tests/ -v
 ```
 
-497 tests across 12 modules. Tests use real SQLite databases via `tmp_path` (no DB mocking). Mitmproxy flows are mocked. Sample API payloads in `tests/conftest.py`.
+517 tests across 13 modules (+ 4 performance benchmarks). Tests use real SQLite databases via `tmp_path` (no DB mocking). Mitmproxy flows are mocked. Sample API payloads in `tests/conftest.py`. Performance tests (`@pytest.mark.slow`) validate 10K-message scale operations.
 
 ## Examples
 
@@ -186,11 +189,23 @@ chatmap export 42 -f csv -o findings.csv
 # Compare two sessions
 chatmap diff 1 2
 
+# Import Claude Code session logs (auto-detected)
+chatmap import ~/.claude/projects/-Users-me/session.jsonl
+
 # Import with custom detection patterns
 chatmap import ~/Downloads/chatgpt-export.json --session "review" --patterns my-patterns.yaml
 
-# View assessment stats (includes DB size)
+# View assessment stats (includes DB size and token usage)
 chatmap stats
+
+# Per-session stats
+chatmap stats --session 3
+
+# Bulk export entire session as JSON
+chatmap export --session 5 -f json -o engagement-report.json
+
+# Lightweight CSV export (tags only, no message content)
+chatmap export --session 5 -f csv --no-content -o tags-only.csv
 
 # Cross-session correlation: find reused credentials
 chatmap correlate --type credential --min 2
@@ -232,6 +247,24 @@ patterns:
 ```
 
 Install PyYAML for custom pattern support: `pip install chatmap[custom]`
+
+## Configuration
+
+Persist defaults in `~/.chatmap/config.yaml`:
+
+```yaml
+db_path: ~/.chatmap/chatmap.db
+proxy:
+  host: 127.0.0.1
+  port: 8080
+  max_db_size_mb: 500
+patterns: ~/.chatmap/patterns.yaml
+suppress:
+  - value: "192.168.1.10"     # my attack box
+  - pattern: internal_hostname  # suppress all internal hostnames
+```
+
+Priority: CLI flags > environment variables > config file > built-in defaults. Pass `--config` to use a non-default config path.
 
 ## Session Management
 
